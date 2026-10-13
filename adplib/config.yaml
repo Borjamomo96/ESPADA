@@ -60,6 +60,6 @@ sip_par_file :                                                              # <s
 #     GROUP     #
 #################
 
-enable_group: True                                                          # <bool | null> Enable source grouping. If blank: skip grouping.
+enable_group: True                                                          # <bool> Enable or disable source grouping. Cannot be blank.
 overlap_mode :  'absflux'                                                   # <str> Required: flux, absflux or area. Cannot be blank, even when grouping is disabled.
 overlap_threshold : 0.8                                                     # <int | float> Required overlap threshold between 0 and 1, inclusive. Cannot be blank, even when grouping is disabled.

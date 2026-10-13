@@ -310,7 +310,7 @@ class Config(dict):
             'sofia_emi_file': str | None,
             'enable_sip': bool,
             'sip_par_file': str | None,
-            'enable_group': bool | None,
+            'enable_group': bool,
             'overlap_mode': str,
             'overlap_threshold': int | float
         }

@@ -323,9 +323,9 @@ parameter:
     **enable_group** (in config.yaml)
 
     - **Description:** If True, ESPADA groups overlapping SoFiA detections and
-      reruns SoFiA/SIP for grouped sources when possible. If blank (null),
-      grouping is skipped.
-    - **Type:** boolean or null
+      reruns SoFiA/SIP for grouped sources when possible. If False, grouping
+      is skipped. It cannot be blank.
+    - **Type:** boolean
 
   overlap_mode: |
     **overlap_mode** (in config.yaml)
