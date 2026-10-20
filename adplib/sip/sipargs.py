@@ -9,6 +9,7 @@ import json
 from traceback import format_exc
 from adplib.exceptions import ConfigurationError, RecoverableFileNotFoundError
 from astropy.io.votable import parse_single_table
+from adplib.workflow import catalog_path, catalog_source_ids, selected_sip_sources
 
 # Logger:
 import logging
@@ -135,7 +136,7 @@ class SiPar(dict):
     )
 
 
-    def __init__(self, parameter_data=None, **kwargs):
+    def __init__(self, parameter_data=None, resolve_catalog=True, **kwargs):
         """Create independent SIP parameters from a startup snapshot or a file.
 
         ``parameter_data`` is a dictionary returned by ``load_parameters``.
@@ -145,6 +146,7 @@ class SiPar(dict):
         super(SiPar, self).__init__(**kwargs)
         self.__dict__ = self
         self.configure(parameter_data=parameter_data, **kwargs)
+        self.resolve_catalog = resolve_catalog
         self.check_sip_args()
 
     @classmethod
@@ -280,6 +282,8 @@ class SiPar(dict):
         ###########################---------catalog_file / user_image: multiple datasets---------##############################
         if len(self.number_list) > 1:
             for key in ('catalog_file', 'user_image'):
+                if key == 'catalog_file' and not self.resolve_catalog:
+                    continue
                 value = getattr(self, key)
                 if value is not None and not isinstance(value, list):
                     raise ValueError(
@@ -297,7 +301,9 @@ class SiPar(dict):
                                 )
 
         ###########################---------catalog_file---------##############################
-        if self.adpalmap_config.enable_sofia:
+        if not self.resolve_catalog:
+            pass  # The coordinator supplies the grouped SoFiA catalog.
+        elif self.adpalmap_config.enable_sofia:
             if self.catalog_file is not None:
                 logger.warning(
                     "The catalog(s) specified in the 'catalog_file' parameter in "
@@ -430,6 +436,8 @@ class SiPar(dict):
                     continue
 
                 ###########################---------catalog_file---------##############################
+                if matched_attr == "catalog_file" and not self.resolve_catalog:
+                    continue
                 if matched_attr == "catalog_file" and not self.adpalmap_config.enable_sofia:
                     # Previous catalogs were found and take priority.
                     if(self.catalog_file is not None):
@@ -510,7 +518,9 @@ class SiPar(dict):
                 setattr(self, matched_attr, deepcopy(value))
 
 
-    def run_sip(self, sopar=None, run=-1, product_profile="regular"):
+    def run_sip(self, sopar=None, run=-1, product_profile="regular", *,
+                catalog=None, mode=None, allowed_source_ids=None,
+                excluded_source_ids=()):
         """
         Run the SIP (Source Identification Pipeline) process with the specified configuration.
 
@@ -524,11 +534,13 @@ class SiPar(dict):
         adpalmap_config: Config() class object with configuration from the configuration file.
         sopar (optional): SoPar() class object with parameters from the SoFiA parameters file.
                           Default=None
-                        
+        catalog, mode: Explicit inputs when processing previous original products.
+        allowed_source_ids: Verified group IDs, or None for unrestricted IDs.
+        excluded_source_ids: Original IDs replaced by verified groups.
 
         Returns:
         ----------
-            None
+            dict: Execution report, including selected source IDs.
 
         Raises:
         ----------
@@ -544,7 +556,8 @@ class SiPar(dict):
                         "PID": self.pid,
                         "input_name": self.input_data.stem,
                         "input_path": str(self.input_data),
-                        "mode": "",  
+                        "mode": mode or "",
+                        "is_group": product_profile == "group",
                         "log_path": "",
                         "outputs": {"images": [],  "files": []}
                     }
@@ -552,14 +565,17 @@ class SiPar(dict):
         ##############################################################################################
         # Check the catalog files availables|set 
 
-        if sopar: # Equivalent to adpalmap_config.enable_sofia for this branch.
+        if sopar:  # Current SoFiA run, either original or grouped.
 
             # Check the current run before considering any older catalogs on disk.
-            if getattr(sopar, "last_exit_code", None) == 8:
-                reason = "SIP skipped: SoFiA detected no sources (exit code 8)."
+            exit_code = getattr(sopar, "last_exit_code", None)
+            if exit_code not in (None, 0):
+                reason = ("SIP skipped: SoFiA detected no sources (exit code 8)."
+                          if exit_code == 8 else
+                          f"SIP skipped: SoFiA failed (exit code {exit_code}).")
                 sip_report.update({
                     "mode": sopar.mode,
-                    "status": "no_sources",
+                    "status": "no_sources" if exit_code == 8 else "disable",
                     "skip_reason": reason,
                     "exit_code": None,
                     "command": [],
@@ -571,24 +587,14 @@ class SiPar(dict):
             base_name = sopar.output_filename
             sip_output_dir = sopar.output_directory / f"{base_name}_figures"
                     
-            sofia_catalog_txt = sopar.output_directory / f"{base_name}_cat.txt"
-            sofia_catalog_xml = sopar.output_directory / f"{base_name}_cat.xml"
-
-            if sofia_catalog_txt.exists() or sofia_catalog_xml.exists():
-                pass
-            else:
-                sofia_catalog_txt = None
-                sofia_catalog_xml = None
-
             # Update SIP report
             sip_report["mode"]     = sopar.mode
             sip_report["log_path"] = sopar.output_directory / f"{base_name}_sip.log"
 
     
-            if sofia_catalog_txt:
-                self.catalog_file = sofia_catalog_txt
-            elif sofia_catalog_xml:
-                self.catalog_file = sofia_catalog_xml
+            resolved_catalog = catalog_path(sopar)
+            if resolved_catalog is not None:
+                self.catalog_file = resolved_catalog
             else:
                 error_msg = (
                     "No valid .txt or .xml catalog for SIP found within the  "
@@ -604,6 +610,18 @@ class SiPar(dict):
                     sip_report.update({'command': '', 'error': error_msg})
                     return sip_report
 
+        elif mode is not None:
+            # Explicit per-mode inputs avoid depending on a preceding SIP call.
+            if catalog is None:
+                sip_report.update(
+                    status="disable", skip_reason=f"No original catalogue for {mode}.",
+                    command=[], error="",
+                )
+                return sip_report
+            self.catalog_file = Path(catalog)
+            base_name = self.catalog_file.name.replace('_cat.txt', '').replace('_cat.xml', '')
+            sip_output_dir = self.catalog_file.parent / f"{base_name}_figures"
+            sip_report["log_path"] = self.catalog_file.parent / f"{base_name}_sip.log"
         else:
             if self.adpalmap_config.run_mode == "both":             
                 if run != 0:
@@ -658,6 +676,31 @@ class SiPar(dict):
 
         ##############################################################################################
 
+        # Select actual catalogue IDs while preserving the user's -id request.
+        # Empty group selections mean correspondence could not be verified.
+        if allowed_source_ids is not None and not allowed_source_ids:
+            sip_report.update(
+                status="disable", skip_reason="No verified grouped sources for SIP.",
+                command=[], error="", source_ids=[],
+            )
+            return sip_report
+        available = catalog_source_ids(self.catalog_file)
+        excluded = set(excluded_source_ids)
+        eligible = [sid for sid in available if sid not in excluded and
+                    (allowed_source_ids is None or sid in allowed_source_ids)]
+        individual_sources, create_summary = selected_sip_sources(self.source_id, eligible)
+        sip_report.update(source_ids=individual_sources, creates_summary=create_summary)
+        selected_ids = ([0] if create_summary else []) + individual_sources
+        if not selected_ids:
+            sip_report.update(
+                status="disable", skip_reason="No sources match the SIP selection.",
+                command=[], error="",
+            )
+            return sip_report
+        # Leave unfiltered -id behavior intact; use explicit IDs only when a
+        # group replaces original detections or only verified groups are allowed.
+        command_ids = selected_ids if excluded or allowed_source_ids is not None else None
+
         # Remove existing log file
         if  sip_report["log_path"].exists():
             try:
@@ -673,7 +716,8 @@ class SiPar(dict):
         # Generate the command
         cmd = self.generate_command(
             exclude=["aux_catalog_file"], 
-            log_path=sip_report["log_path"]
+            log_path=sip_report["log_path"],
+            source_ids=command_ids,
         )
 
         # Update the report
@@ -729,7 +773,8 @@ class SiPar(dict):
                         sip_report,
                         sip_output_dir,
                         base_name,
-                        product_profile=product_profile
+                        product_profile=product_profile,
+                        source_selection=(individual_sources, create_summary),
                     )  
                 except Exception as e:
                     logger.warning(f"Error adding outputs for the html report (non-critical): {e}")
@@ -761,7 +806,7 @@ class SiPar(dict):
             return sip_report
         
   
-    def generate_command(self, exclude=None, log_path=None):
+    def generate_command(self, exclude=None, log_path=None, source_ids=None):
         """
         Generates a command based on the shortcuts defined in ATTRIBUTE_SHORTCUTS and 
         the non-None attributes of the instance.
@@ -808,8 +853,8 @@ class SiPar(dict):
             
         ###########################--------------list-type--------------##############################
             elif attr_name == "source_id":
-                attr_value = getattr(self, attr_name, None) 
-                if attr_value:
+                attr_value = source_ids if source_ids is not None else getattr(self, attr_name, None)
+                if attr_value is not None and attr_value != []:
                     cmd.append(shortcut[0])
                     if isinstance(attr_value, list):
                         for value in attr_value:
@@ -820,7 +865,6 @@ class SiPar(dict):
                     #pass
                     cmd.append(shortcut[0])
                     cmd.append(str(-1))
-                    self.source_id = int(-1)
                     logger.info(
                         "No value set for 'source_id' parameter. Setting 'source_id' to -1 " 
                         "to get images for all sources and summary images"
@@ -1012,7 +1056,8 @@ class SiPar(dict):
                 raise
               
 
-    def report_outputs(self, sip_report, output_dir, base_name, product_profile="regular"):
+    def report_outputs(self, sip_report, output_dir, base_name, product_profile="regular",
+                       source_selection=None):
         """
         Register expected SIP output products in a report entry.
 
@@ -1045,26 +1090,11 @@ class SiPar(dict):
                 return
             sip_report['outputs']['images'].append(image_info)
 
-        num_sources = self.detect_source_count() 
-
-        if self.source_id is None:
-            individual_sources = range(1, num_sources+1)
-            create_summary = False
-        elif self.source_id == -1:
-            individual_sources = range(1, num_sources+1)
-            create_summary = True     
-        elif self.source_id == 0:
-            individual_sources = []
-            create_summary = True       
-        elif isinstance(self.source_id, list):
-            if -1 in self.source_id:
-                individual_sources = range(1, num_sources+1)
-                create_summary = True 
-            else: # In case of 0 or id > number of sources
-                create_summary = 0 in self.source_id
-                cleaned_sources = [s for s in self.source_id if s != 0]
-                valid_sources = [s for s in cleaned_sources if 1 <= s <= num_sources]
-                individual_sources = valid_sources
+        if source_selection is None:
+            source_selection = selected_sip_sources(
+                self.source_id, catalog_source_ids(self.catalog_file)
+            )
+        individual_sources, create_summary = source_selection
 
         for i in individual_sources:
             source_prefix = f"_{i}"
@@ -1077,14 +1107,13 @@ class SiPar(dict):
                 "description": "Moment 0 image",
                 "software-id": "sip"
             })
-            if hasattr(self, 'source_id') and getattr(self, 'source_id') is not None:
-                add_image({
-                    "type": "mom0_usr",
-                    "path": output_dir / f"{base_name}{source_prefix}_mom0_usr.{suffix}",
-                    "source_id": i,
-                    "description": "Moment 0 image (continuum overlaid)",
-                    "software-id": "sip"
-                })
+            add_image({
+                "type": "mom0_usr",
+                "path": output_dir / f"{base_name}{source_prefix}_mom0_usr.{suffix}",
+                "source_id": i,
+                "description": "Moment 0 image (continuum overlaid)",
+                "software-id": "sip"
+            })
             add_image({
                 "type": "snr",
                 "path": output_dir / f"{base_name}{source_prefix}_snr.{suffix}",

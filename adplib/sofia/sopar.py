@@ -835,6 +835,19 @@ class SoPar(dict):
         logger.info(f"Parameters updated. Mode: {self.mode}.")
 
 
+    def for_group(self, group_mask, input_region_from_mask=None):
+        """Clone effective parameters without mutating the original run or Config."""
+        grouped = type(self).__new__(type(self))
+        dict.__init__(grouped)
+        grouped.__dict__ = grouped
+        for key, value in self.items():
+            grouped[key] = value if key == "adpalmap_config" else deepcopy(value)
+        grouped.group = True
+        grouped.pop("last_exit_code", None)
+        grouped.pop("mask3d", None)
+        grouped.update_group_parameters(group_mask, input_region_from_mask)
+        return grouped
+
     def update_group_parameters(self, group_mask, input_region_from_mask=None):
 
         """
@@ -1132,7 +1145,7 @@ class SoPar(dict):
             if self.adpalmap_config.enable_group:
                 self.mask3d = (
                     self.output_directory 
-                    / f"{self.mode}_{self.input_data.stem}_mask.fits"
+                    / f"{self.output_filename}_mask.fits"
                 )
 
         except subprocess.CalledProcessError as e:
@@ -1254,23 +1267,23 @@ class SoPar(dict):
             Report dictionary returned by the SoFiA execution step.
         """
         
-        mode = sopar_report["mode"]
+        base_name = self.output_filename
 
         sopar_report['outputs']['images'].append({
             "type": "diag",
-            "path": self.output_directory / f"{mode}_{self.input_data.stem }_diagnostic.eps",
+            "path": self.output_directory / f"{base_name}_diagnostic.eps",
             "description": "Diagnostic Plot",
             "software-id": "sofia"
         })
         sopar_report['outputs']['images'].append({
             "type": "rel",
-            "path": self.output_directory / f"{mode}_{self.input_data.stem }_rel.eps",
+            "path": self.output_directory / f"{base_name}_rel.eps",
             "description": "Realibiliy Plot",
             "software-id": "sofia"
         })
         sopar_report['outputs']['images'].append({
             "type": "skellman",
-            "path": self.output_directory / f"{mode}_{self.input_data.stem}_skellam.eps",
+            "path": self.output_directory / f"{base_name}_skellam.eps",
             "description": "Skellam Plot",
             "software-id": "sofia"
         })
@@ -1282,14 +1295,14 @@ class SoPar(dict):
         })    
         sopar_report['outputs']['files'].append({
             "type": "catalog_txt",
-            "path": self.output_directory / f"{mode}_{self.input_data.stem}_cat.txt",
+            "path": self.output_directory / f"{base_name}_cat.txt",
             "format": "txt",
             "software-id": "sofia"
         })
         sopar_report['outputs']['files'].append({
             "type": "catalog_xml",
-            "path": self.output_directory / f"{mode}_{self.input_data.stem}_xlm.txt",
-            "format": "xlm",
+            "path": self.output_directory / f"{base_name}_cat.xml",
+            "format": "xml",
             "software-id": "sofia"
         })
 

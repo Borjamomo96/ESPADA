@@ -85,7 +85,7 @@
       Final SoFiA source count unavailable.
     {% endif %}
   </p>
-  <p class="grouping-note">Original IDs refer to the initial SIP sources; final IDs refer to the grouped SoFiA catalogue.</p>
+  <p class="grouping-note">Original IDs refer to the initial SoFiA catalogue; final IDs refer to the grouped SoFiA catalogue. Verified groups replace their members in the individual SIP products.</p>
   {% if grouping_summary.spectral_coordinates is defined %}
   <p class="grouping-note">Channel indices: zero-based, inclusive, relative to the original cube.</p>
   {% endif %}
@@ -99,6 +99,14 @@
   </details>
   {% elif grouping_summary.status == 'no_groups' %}
   <p>No detections met the grouping criterion.</p>
+  {% endif %}
+
+  {% if grouping_summary.fallback_source_ids %}
+  <p>Original sources retained because grouped replacements could not be verified:
+    {% for source_id in grouping_summary.fallback_source_ids %}
+      {{ source_link(source_id, 'regular', regular_sources) }}{% if not loop.last %}, {% endif %}
+    {% endfor %}.
+  </p>
   {% endif %}
 
   {% if grouping_summary.ungrouped_source_ids %}

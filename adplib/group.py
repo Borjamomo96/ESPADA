@@ -586,7 +586,7 @@ class group(dict):
 
 
     def summary_report(self, mode):
-        """Expose grouping metadata through the existing worker result tuple."""
+        """Expose grouping metadata through the worker's named grouping section."""
         return {
             'software_id': 'Grouping',
             'input_path': str(self.input_data),

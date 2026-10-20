@@ -27,6 +27,7 @@
     <ul class="legend">
       <li><span class="ok"></span> Module ran normally</li>
       <li><span class="no_sources"></span> No sources found</li>
+      <li><span class="disable"></span> Execution skipped</li>
       <li><span class="error"></span> Errors </li>
     </ul>
     <!-- Aquí van las pestañas desplegables por dataset -->
@@ -65,6 +66,9 @@
                   </div>
                   {% if sw.warning_number is not none %}
                     <div class="sw-warnings">Nº warnings: <em>{{ sw.warning_number }}</em></div>
+                  {% endif %}
+                  {% if sw.source_ids is not none and not sw.skip_reason %}
+                    <div class="sw-warnings">Selected sources: <em>{{ sw.source_ids | join(', ') or 'Overview only' }}</em></div>
                   {% endif %}
 
                   <div class="btn-group">

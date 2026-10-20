@@ -117,7 +117,8 @@ file:
     **SIP argument configuration file**
 
     `sip_args.yaml` contains the default arguments passed to the external
-    `sofia_image_pipeline` command when `enable_sip: True`.
+    `sofia_image_pipeline` command. `enable_sip` controls original sources;
+    `enable_group` also runs SIP for grouped sources, even with SIP disabled.
 
     **Accepted parameters**
     - catalog_file
@@ -308,8 +309,10 @@ parameter:
   enable_sip: |
     **enable_sip** (in config.yaml)
 
-    - **Description:** If True, ESPADA runs the external
-      `sofia_image_pipeline` command through the SIP wrapper.
+    - **Description:** If True, ESPADA runs SIP for original detections without
+      a verified grouped replacement. SIP runs after grouping and grouped SoFiA.
+      If no groups are produced, all original detections remain eligible.
+      Grouped SIP is controlled independently by `enable_group`.
     - **Type:** boolean
 
   sip_par_file: |
@@ -323,8 +326,9 @@ parameter:
     **enable_group** (in config.yaml)
 
     - **Description:** If True, ESPADA groups overlapping SoFiA detections and
-      reruns SoFiA/SIP for grouped sources when possible. If False, grouping
-      is skipped. It cannot be blank.
+      reruns SoFiA/SIP for grouped sources when possible, even if `enable_sip`
+      is False. Previous SoFiA products can be used when `enable_sofia` is False.
+      If False, all group stages are skipped. It cannot be blank.
     - **Type:** boolean
 
   overlap_mode: |

@@ -42,9 +42,11 @@ ESPADA is designed for minimal user intervention, while still allowing users to 
 
 At a high level, ESPADA follows this sequence:
 
-<p>
-  <img src="https://raw.githubusercontent.com/Borjamomo96/ESPADA/main/adpweb/images/Workflow_v2-1.png" alt="ESPADA workflow" width="450">
-</p>
+**Input data → original SoFiA + QA → Group → grouped SoFiA → SIP**
+
+Grouping and grouped SoFiA finish before SIP starts. In `both` mode, the original
+absorption run still precedes emission, including the existing `abs_flag_cube`
+behavior. Each dataset remains one worker.
 
 The main module, `espada`, orchestrates the workflow. The secondary modules are:
 
@@ -56,7 +58,53 @@ The main module, `espada`, orchestrates the workflow. The secondary modules are:
 | `sopar` | Prepare and run SoFiA-2. |
 | `sipargs` | Translate `sip_args.yaml` into SIP command-line arguments. |
 | `group` | Group overlapping source detections and re-process grouped masks. |
+| `workflow` | Define named worker results and final source selections. |
 | `report` | Generate JSON and interactive HTML reports. |
+
+### Execution switches and source selection
+
+| Switch | Responsibility |
+| --- | --- |
+| `enable_sofia` | Original SoFiA execution. When disabled, grouping can use previous masks and catalogs. |
+| `enable_sip` | SIP for original sources that have no verified grouped replacement. Without groups, these are all original detections. |
+| `enable_group` | Grouping, grouped SoFiA, and grouped SIP, even when `enable_sip` is false. |
+
+No overlapping detections is a normal outcome. It does not prevent original SIP.
+Only a verified correspondence to a successfully measured group removes an
+original detection from the final selection. Missing, ambiguous or failed
+grouped replacements leave the affected originals eligible. A failure in one
+mode does not cancel the other mode's grouping or SIP.
+
+Selection does not rewrite catalogs or renumber their IDs. SIP's source selection
+is intersected with eligible IDs in each catalog. Requested overview images still
+describe the complete corresponding catalog. Group-only runs retain their
+existing YAML-based SIP settings; SIP CLI overrides apply when `enable_sip` is
+enabled. A user-supplied unrelated catalog does not inherit the previous mask's
+source-ID exclusions.
+
+Grouped SoFiA objects clone effective original parameters, including CLI and
+automatic setup changes. When using prior outputs, the existing mask-region
+recovery remains in effect.
+
+### Worker results and future integration
+
+Workers return `DatasetResult`, with named `executions`, `qa`, `grouping`, and
+`source_selections` fields. Execution records explicitly mark grouped products,
+and their order is preserved in the report. Source selections identify the
+dataset, mode, original/grouped catalog, and eligible source IDs independently
+of SIP's `-id` option. The report reader also accepts legacy result tuples.
+
+The point immediately after final source selection and before SIP is reserved
+for future Amase integration. This phase adds no Amase parameters, dependencies,
+or execution.
+
+### Product retention
+
+Startup cleanup of previous SoFiA, SIP, and group outputs is unchanged. Post-run
+cleanup of grouped SoFiA products and SIP figures is commented out pending a
+second-priority review of retention requirements. Existing report product
+profiles remain in effect; retaining a file does not automatically display it.
+Log cleanup and temporary parameter-file cleanup are unchanged.
 
 ## Requirements
 
@@ -527,7 +575,9 @@ The grouping algorithm:
 3. Computes pairwise overlap using `area`, `flux`, or `absflux`.
 4. Creates connected groups of sources whose mutual overlap exceeds `overlap_threshold`.
 5. Builds a grouped mask.
-6. Re-runs SoFiA and SIP on grouped detections only.
+6. Re-runs SoFiA on grouped detections and verifies the correspondence to original IDs.
+7. Runs SIP after grouping: eligible original detections under `enable_sip`,
+   and verified grouped sources under `enable_group`.
 
 The documented default choice, `overlap_mode: absflux` and `overlap_threshold: 0.8`, has worked well in limited point-source tests, but the optimal choice may depend on source morphology and science goals.
 

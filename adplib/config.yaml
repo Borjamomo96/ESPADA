@@ -53,13 +53,13 @@ sofia_emi_file :                                                            # <s
 #      SIP      #
 #################
 
-enable_sip : True                                                           # <bool> Allows you to use the 'siparg' module where the software SIP is executed
+enable_sip : True                                                           # <bool> Run SIP for original detections without a verified grouped replacement, after grouping. Grouped SIP is controlled by enable_group.
 sip_par_file :                                                              # <str | null> SIP argument file. If blank: use packaged adplib/sip/sip_args.yaml.
 
 #################
 #     GROUP     #
 #################
 
-enable_group: True                                                          # <bool> Enable or disable source grouping. Cannot be blank.
+enable_group: True                                                          # <bool> Enable grouping, grouped SoFiA and grouped SIP, even with enable_sip=False. Cannot be blank.
 overlap_mode :  'absflux'                                                   # <str> Required: flux, absflux or area. Cannot be blank, even when grouping is disabled.
 overlap_threshold : 0.8                                                     # <int | float> Required overlap threshold between 0 and 1, inclusive. Cannot be blank, even when grouping is disabled.

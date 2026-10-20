@@ -14,6 +14,7 @@ from pprint import pprint
 # Logger:
 import logging
 from adplib.logger import Logger
+from adplib.workflow import DatasetResult, iter_worker_reports
 logger= Logger.get_logger()
 
 
@@ -45,8 +46,8 @@ def resolve_software_status(sw, error, warnings, exit_code):
 
     if error:
         return 'error'
-    if sw.get('status') == NO_SOURCES_STATUS:
-        return NO_SOURCES_STATUS
+    if sw.get('status') in (NO_SOURCES_STATUS, 'disable'):
+        return sw['status']
     if warnings is not None and warnings > DEFAULT_WARNING_THRESHOLD:
         return 'warning'
     return 'ok'
@@ -88,7 +89,7 @@ class Report:
         output_dir : pathlib.Path
             Pipeline output directory where the report folder will be created.
         worker_results : list
-            Worker result tuples collected after processing datasets.
+            Named worker results collected after processing datasets.
         template : pathlib.Path
             HTML template used to render the report.
         raw_log_path : pathlib.Path, optional
@@ -181,10 +182,10 @@ class Report:
         }
         
         # This process each dataset
-        for dataset_tuple in self.worker_results:
+        for worker_result in self.worker_results:
             all_software = []
-            input_path = None
-            input_name = None
+            input_path = worker_result.input_path if isinstance(worker_result, DatasetResult) else None
+            input_name = worker_result.input_name if isinstance(worker_result, DatasetResult) else None
             images = []
             qa_by_mode = {}
             grouping_by_mode = {}
@@ -194,162 +195,163 @@ class Report:
             #######################################################################################    
             # COMPLETE INFORMATION BY SOFTWARE
 
-            for software_list in dataset_tuple:
-                for sw in software_list:
-                    # Identify input data
-                    if not input_path and sw.get('input_path'):
-                        input_path = str(sw['input_path'])
-                    if not input_name and sw.get('input_name'):
-                        input_name = str(sw['input_name'])
-                    if not input_name and input_path:
-                        input_name = Path(input_path).stem
+            for sw in iter_worker_reports(worker_result):
+                # Identify input data
+                if not input_path and sw.get('input_path'):
+                    input_path = str(sw['input_path'])
+                if not input_name and sw.get('input_name'):
+                    input_name = str(sw['input_name'])
+                if not input_name and input_path:
+                    input_name = Path(input_path).stem
 
-                    # Grouping metadata is not a separate software execution.
-                    if sw['software_id'] == 'Grouping':
-                        summary = sw.get('grouping_summary')
-                        if summary is not None:
-                            grouping_by_mode[sw.get('mode', '')] = summary
-                        continue
-                    
-                    # Group flag
-                    is_group = software_list is dataset_tuple[3]
-                    
-                    
-                    if sw['software_id'] == 'QA':
-                        mode = sw.get('mode', '')
-                        if mode not in qa_by_mode:
-                            qa_by_mode[mode] = {
-                                'cube_statistics': {},
-                                'mask_comparison': {},
-                                'images': []
-                            }
+                # Grouping metadata is not a separate software execution.
+                if sw['software_id'] == 'Grouping':
+                    summary = sw.get('grouping_summary')
+                    if summary is not None:
+                        grouping_by_mode[sw.get('mode', '')] = summary
+                    continue
 
-                        cube_stats = sw.get('cube_statistics', {})
-                        mask_comparison = sw.get('mask_comparison', {})
+                # Group flag
+                is_group = sw.get('is_group', False)
 
-                        if cube_stats:
-                            qa_by_mode[mode]['cube_statistics'] = cube_stats
-                        if mask_comparison:
-                            qa_by_mode[mode]['mask_comparison'] = mask_comparison
 
-                        if 'outputs' in sw and 'images' in sw['outputs']:
-                            for img in sw['outputs']['images']:
-                                img['is_qa'] = True
-                                img['software-id'] = 'qa'
-                                img['mode'] = mode
-                                qa_by_mode[mode]['images'].append(img)
-                                images.append(img)
-                            
-                        continue
-            
-                    
-                    error = sw.get('error', '')
-                    warnings = sw.get('warning_number')
-                    exit_code = sw.get('exit_code')
-                    if exit_code is None and not sw.get('skip_reason'):
-                        exit_code = 0 if not error else 1
-                    
-                    sw_status = resolve_software_status(sw, error, warnings, exit_code)
-                    sw_status_severity = REPORT_STATUS_SEVERITY.get(sw_status, 'error')
-                    has_error, has_warning = update_status_counters(parsed_data, sw_status)
-                    error_exist = error_exist or has_error
-                    warning_exist = warning_exist or has_warning
-                    software_statuses.add(sw_status)
-
-                    # Use the SoFiA parameter-file content loaded at startup.
-                    # Checking the presence of the key preserves an empty captured file.
-                    # Read the file from disk only when the report does not contain that content.
-                    if 'sofia_parfile_content' in sw:
-                        parfile_content = sw['sofia_parfile_content']
-                    else:
-                        parfile_content = self._read_log_file(sw.get('sofia_parfile', ''))
-                   
-                    ###############################################################################
-                    # COMPLETE SOFTWARE INFORMATION
-                    software_info = {
-                        # Id
-                        'software_id': sw['software_id'],
-                        'software_version': '',  # CHANGE. Include the software version.
-                        'mode': sw.get('mode', ''), 
-                        
-                        # execution info
-                        'execution_info': {
-                            'pid': sw.get('PID'),
-                            'start_time': '',  # TODO: Get actual execution times.
-                            'end_time': '',
-                            'duration_seconds': None,
-                            'exit_code': exit_code,
-                            #'host': socket.gethostname()
-                        },
-                        
-                        # Status and errors
-                        'status_info': {
-                            'status': sw_status,
-                            'status_severity': sw_status_severity,
-                            'error_message': error,
-                            'skip_reason': sw.get('skip_reason', ''),
-                            'error_type': (
-                                'runtime' if error and sw_status_severity == 'error' else None
-                            ),
-                            'software_exit_message': sw.get('sofia_exit_message', ''),
-                            'software_subprocess_error': sw.get('sofia_subprocess_error', ''),
-                            'warning_count': warnings,
-                            'warnings_list': [],  # CHANGE. Can be removed.
-                            'is_group': is_group
-                        },
-                        
-                        # Configuration
-                        'configuration': {
-                            'parfile_used': str(sw.get('sofia_parfile', '')) if 'sofia_parfile' in sw else '',
-                            'parfile_content': parfile_content,
-                            'formatted_parfile': self._format_parfile_content(
-                                parfile_content,
-                                sw.get('sofia_par_changes', {})
-                            ) if 'sofia_parfile' in sw else '',
-                            'parameters_changed': sw.get('sofia_par_changes', {}),
-                            'command_executed': ' '.join(sw.get('command', [])) if 'command' in sw else '',
-                            'command_args': sw.get('command', [])
-                        },
-                        
-                        # Logs
-                        'logs': {
-                            'log_path': str(sw.get('log_path', '')),
-                            'log_content': self._read_log_file(sw.get('log_path', '')),
-                            'log_size_bytes': os.path.getsize(sw.get('log_path', '')) if sw.get('log_path') and os.path.exists(sw.get('log_path')) else 0
-                        },
-                        
-                        # Outputs
-                        'outputs': {
-                            'files_generated': sw.get('outputs', {}).get('files', []),
-                            'images_generated': [],
-                            'quality_metrics': {}  # CHANGE. Quantitative metrics to be added.
+                if sw['software_id'] == 'QA':
+                    mode = sw.get('mode', '')
+                    if mode not in qa_by_mode:
+                        qa_by_mode[mode] = {
+                            'cube_statistics': {},
+                            'mask_comparison': {},
+                            'images': []
                         }
-                    }
-                    
-                    all_software.append(software_info)
-                    
-                    # Process software images
+
+                    cube_stats = sw.get('cube_statistics', {})
+                    mask_comparison = sw.get('mask_comparison', {})
+
+                    if cube_stats:
+                        qa_by_mode[mode]['cube_statistics'] = cube_stats
+                    if mask_comparison:
+                        qa_by_mode[mode]['mask_comparison'] = mask_comparison
+
                     if 'outputs' in sw and 'images' in sw['outputs']:
                         for img in sw['outputs']['images']:
-                            img['mode'] = sw.get('mode', None)
-                            img['is_qa'] = False
-                            img['is_group'] = is_group
-                            if sw['software_id'] == 'SoFiA-2':
-                                img['software-id'] = 'sofia'
-                            elif sw['software_id'] == 'SIP':
-                                img['software-id'] = 'sip'
-                            elif sw['software_id'] == 'QA':
-                                img['software-id'] = 'qa'
+                            img['is_qa'] = True
+                            img['software-id'] = 'qa'
+                            img['mode'] = mode
+                            qa_by_mode[mode]['images'].append(img)
+                            images.append(img)
 
-                            
-                            software_info['outputs']['images_generated'].append({
-                                'path': str(img.get('path')),
-                                'type': img.get('type'),
-                                'description': img.get('description'),
-                                'size_bytes': os.path.getsize(img['path']) if img.get('path') and os.path.exists(img['path']) else 0
-                            })
-                        
-                        images.extend(sw['outputs']['images'])
+                    continue
+
+
+                error = sw.get('error', '')
+                warnings = sw.get('warning_number')
+                exit_code = sw.get('exit_code')
+                if exit_code is None and not sw.get('skip_reason'):
+                    exit_code = 0 if not error else 1
+
+                sw_status = resolve_software_status(sw, error, warnings, exit_code)
+                sw_status_severity = REPORT_STATUS_SEVERITY.get(sw_status, 'error')
+                has_error, has_warning = update_status_counters(parsed_data, sw_status)
+                error_exist = error_exist or has_error
+                warning_exist = warning_exist or has_warning
+                software_statuses.add(sw_status)
+
+                # Use the SoFiA parameter-file content loaded at startup.
+                # Checking the presence of the key preserves an empty captured file.
+                # Read the file from disk only when the report does not contain that content.
+                if 'sofia_parfile_content' in sw:
+                    parfile_content = sw['sofia_parfile_content']
+                else:
+                    parfile_content = self._read_log_file(sw.get('sofia_parfile', ''))
+
+                ###############################################################################
+                # COMPLETE SOFTWARE INFORMATION
+                software_info = {
+                    # Id
+                    'software_id': sw['software_id'],
+                    'software_version': '',  # CHANGE. Include the software version.
+                    'mode': sw.get('mode', ''),
+                    'stage': sw.get('stage', sw['software_id']),
+                    'source_ids': sw.get('source_ids'),
+
+                    # execution info
+                    'execution_info': {
+                        'pid': sw.get('PID'),
+                        'start_time': '',  # TODO: Get actual execution times.
+                        'end_time': '',
+                        'duration_seconds': None,
+                        'exit_code': exit_code,
+                        #'host': socket.gethostname()
+                    },
+
+                    # Status and errors
+                    'status_info': {
+                        'status': sw_status,
+                        'status_severity': sw_status_severity,
+                        'error_message': error,
+                        'skip_reason': sw.get('skip_reason', ''),
+                        'error_type': (
+                            'runtime' if error and sw_status_severity == 'error' else None
+                        ),
+                        'software_exit_message': sw.get('sofia_exit_message', ''),
+                        'software_subprocess_error': sw.get('sofia_subprocess_error', ''),
+                        'warning_count': warnings,
+                        'warnings_list': [],  # CHANGE. Can be removed.
+                        'is_group': is_group
+                    },
+
+                    # Configuration
+                    'configuration': {
+                        'parfile_used': str(sw.get('sofia_parfile', '')) if 'sofia_parfile' in sw else '',
+                        'parfile_content': parfile_content,
+                        'formatted_parfile': self._format_parfile_content(
+                            parfile_content,
+                            sw.get('sofia_par_changes', {})
+                        ) if 'sofia_parfile' in sw else '',
+                        'parameters_changed': sw.get('sofia_par_changes', {}),
+                        'command_executed': ' '.join(sw.get('command', [])) if 'command' in sw else '',
+                        'command_args': sw.get('command', [])
+                    },
+
+                    # Logs
+                    'logs': {
+                        'log_path': str(sw.get('log_path', '')),
+                        'log_content': self._read_log_file(sw.get('log_path', '')),
+                        'log_size_bytes': os.path.getsize(sw.get('log_path', '')) if sw.get('log_path') and os.path.exists(sw.get('log_path')) else 0
+                    },
+
+                    # Outputs
+                    'outputs': {
+                        'files_generated': sw.get('outputs', {}).get('files', []),
+                        'images_generated': [],
+                        'quality_metrics': {}  # CHANGE. Quantitative metrics to be added.
+                    }
+                }
+
+                all_software.append(software_info)
+
+                # Process software images
+                if 'outputs' in sw and 'images' in sw['outputs']:
+                    for img in sw['outputs']['images']:
+                        img['mode'] = sw.get('mode', None)
+                        img['is_qa'] = False
+                        img['is_group'] = is_group
+                        if sw['software_id'] == 'SoFiA-2':
+                            img['software-id'] = 'sofia'
+                        elif sw['software_id'] == 'SIP':
+                            img['software-id'] = 'sip'
+                        elif sw['software_id'] == 'QA':
+                            img['software-id'] = 'qa'
+
+
+                        software_info['outputs']['images_generated'].append({
+                            'path': str(img.get('path')),
+                            'type': img.get('type'),
+                            'description': img.get('description'),
+                            'size_bytes': os.path.getsize(img['path']) if img.get('path') and os.path.exists(img['path']) else 0
+                        })
+
+                    images.extend(sw['outputs']['images'])
 
             #######################################################################################
 
@@ -382,7 +384,9 @@ class Report:
                 # Overall status
                 'status': dataset_status,
                 'qa_by_mode': qa_by_mode,
-                'grouping_by_mode': grouping_by_mode
+                'grouping_by_mode': grouping_by_mode,
+                'source_selections': (worker_result.source_selections
+                                      if isinstance(worker_result, DatasetResult) else []),
             }
 
             #######################################################################################
@@ -952,6 +956,7 @@ class Report:
                 'status_title': status_title,
                 'sofia_parfile': sw['configuration']['formatted_parfile'],
                 'command': sw['configuration']['command_executed'],
+                'source_ids': sw.get('source_ids'),
                 'is_group': sw['status_info']['is_group']
             })
         
@@ -963,7 +968,8 @@ class Report:
             'images': dataset['images'],
             'images_grouped': dataset['images_grouped'],
             'qa_by_mode': dataset.get('qa_by_mode', {}),
-            'grouping_by_mode': dataset.get('grouping_by_mode', {})
+            'grouping_by_mode': dataset.get('grouping_by_mode', {}),
+            'source_selections': dataset.get('source_selections', [])
         }
         
         self._html_summary_cache[dataset_id] = html_summary

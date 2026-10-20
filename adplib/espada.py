@@ -4,6 +4,9 @@ Contact: Borja Montoro Molina (borjamomo96@gmail.com)
 #Configuration
 from adplib.exceptions import RecoverableError, ConfigurationError
 from adplib.config import Config, load_run_parameters
+from adplib.workflow import (
+    DatasetResult, catalog_path, catalog_source_ids, grouped_source_selection,
+)
 
 import os
 import shutil
@@ -858,8 +861,8 @@ def process_data(id_number,
 
     Returns
     -------
-    tuple
-        SoFiA, SIP, QA, and grouping report sections for the parent process.
+    DatasetResult
+        Named reports and source selections for the parent process.
     """
 
     # This logger instance was initialized in worker_init
@@ -1033,441 +1036,228 @@ def process_data(id_number,
                     "SoFiA execution skipped")
     ##############################################################################################
     
-    ##############################################################################################
-    # Run SIP
-    
-    if adpalmap_config.enable_sip == True:
+    # Named results retain execution order and explicit original/group metadata.
+    result = DatasetResult(
+        input_path=str(input_data) if input_data else None,
+        input_name=input_data.stem if input_data else f"dataset_{id_number}",
+        qa=qa_report,
+    )
+    for report in sofia_report:
+        result.add_execution(report)
 
-        sip_report = []
-        
-        adpalmap_sipar = SiPar(
-            parameter_data=run_parameters["sip"],
-            sip_file_path = adpalmap_config.sip_par_file, adpalmap_config = adpalmap_config,
-            input_data = input_data,  ancillary_data = ancillary_data,
-            sargs = args.sip_args,
-            number_list = number_list, id_number = id_number, pid = pid
-            )
-        
-        adpalmap_sipar.update_input_parameters()
-              
-        if adpalmap_config.enable_sofia == True:
-            
-            if adpalmap_config.run_mode == 'emission':         
-                sip_report.append(
-                    adpalmap_sipar.run_sip(sopar=adpalmap_sopar_emi)
-                )
+    modes = ("absorption", "emission") if adpalmap_config.run_mode == "both" else (
+        adpalmap_config.run_mode,
+    )
+    originals = {}
+    if adpalmap_config.enable_sofia:
+        if "absorption" in modes:
+            originals["absorption"] = adpalmap_sopar_abs
+        if "emission" in modes:
+            originals["emission"] = adpalmap_sopar_emi
 
-            elif adpalmap_config.run_mode == 'absorption':
-                sip_report.append(
-                    adpalmap_sipar.run_sip(sopar=adpalmap_sopar_abs)
-                )
-            elif adpalmap_config.run_mode == 'both':
-                sip_report.append(
-                    adpalmap_sipar.run_sip(sopar=adpalmap_sopar_abs)
-                )
-                sip_report.append(
-                    adpalmap_sipar.run_sip(sopar=adpalmap_sopar_emi, run=0)
-                )
-        
-        else: 
-            if adpalmap_config.run_mode == 'emission':         
-                sip_report.append(
-                    adpalmap_sipar.run_sip()
-                )
-            elif adpalmap_config.run_mode == 'absorption':
-                sip_report.append(
-                    adpalmap_sipar.run_sip()
-                )
-            elif adpalmap_config.run_mode == 'both':
-                sip_report.append(
-                    adpalmap_sipar.run_sip()
-                )
-                sip_report.append(
-                    adpalmap_sipar.run_sip(run=0)
-                )
+    grouped_runs = {}
+    replacements = {}
 
-    else:
-        sip_report = []
-        logger.info(f"'enable_sip' set to {adpalmap_config.enable_sip}. SIP execution skipped")
-    ##############################################################################################
-    
-    ##############################################################################################
-    # Run Group
-    
+    # Group and remeasure before any SIP execution. Each mode is independent:
+    # failure in absorption must not prevent grouping or SIP in emission.
     if adpalmap_config.enable_group:
-    
-        group_report = []
-        adpalmap_group = group(adpalmap_config=adpalmap_config, input_data=input_data)
+        for mode in modes:
+            try:
+                if mode not in originals:
+                    original = SoPar(
+                        parameter_data=run_parameters["sofia"][mode],
+                        sofia_file_path=(adpalmap_config.sofia_abs_file
+                                         if mode == "absorption"
+                                         else adpalmap_config.sofia_emi_file),
+                        adpalmap_config=adpalmap_config, mode=mode, pid=pid,
+                        sofia_threads=sofia_threads,
+                    )
+                    original.update_input_parameters(
+                        args.sofia_par, input_data=input_data,
+                        primary_beam=primary_beam, mask=mask,
+                        run=0 if mode == "emission" and len(modes) == 2 else -1,
+                    )
+                    originals[mode] = original
+                original = originals[mode]
+                if getattr(original, "last_exit_code", None) not in (None, 0):
+                    logger.info(f"Grouping skipped: original SoFiA did not produce sources. Mode: {mode}.")
+                    continue
+                grouper = group(adpalmap_config=adpalmap_config, input_data=input_data)
+                logger.info(f"Source Grouping start. Mode: {mode}. Input data: {input_data}")
+                original_mask = grouper.find_mask_sofia(sopar=original, mode=mode)
+                if original_mask is None:
+                    logger.warning(f"Group execution skipped: no original mask. Mode: {mode}.")
+                    continue
+                grouped_mask = grouper.group_sofia_detections(input_data, original_mask)
+                if grouper.grouping_summary is not None:
+                    result.grouping.append(grouper.summary_report(mode))
+                logger.info(f"Source Grouping finished. Mode: {mode}.")
+                if grouped_mask is None:
+                    continue
+                grouped = original.for_group(
+                    grouped_mask,
+                    input_region_from_mask=getattr(grouper, "input_region_from_mask", None),
+                )
+                group_report = grouped.run_sofia(
+                    run=0 if mode == "emission" and len(modes) == 2 else -1
+                )
+                result.add_execution(group_report, is_group=True)
+                # Keep a failed run too, so SIP can report why it was skipped.
+                grouped_runs[mode] = (grouped, [])
+                summary = grouper.resolve_sofia_groups(original_mask, grouped, group_report)
+                replaced, eligible = grouped_source_selection(summary)
+                if group_report.get("error") or group_report.get("exit_code", 0) != 0:
+                    replaced, eligible = set(), []
+                replacements[mode] = replaced
+                grouped_runs[mode] = (grouped, eligible)
+                if summary is not None:
+                    fallback = sorted({source_id for entry in summary["groups"]
+                                       for source_id in entry["original_ids"]} - replaced)
+                    summary["fallback_source_ids"] = fallback
+                    summary["selected_group_source_ids"] = eligible
+                    if fallback:
+                        logger.warning(
+                            f"Keeping original sources {fallback}: grouped replacements "
+                            f"could not be verified. Mode: {mode}."
+                        )
+            except Exception as error:
+                logger.error(f"Group execution failed. Mode: {mode}. Error: {error}")
+                Logger.raw(format_exc())
+    else:
+        logger.info("'enable_group' set to False. Group execution skipped")
 
+    # Resolve original SIP catalogs separately: a missing original catalog must
+    # not prevent SIP of a successfully remeasured group.
+    regular_sip = None
+    if adpalmap_config.enable_sip:
         try:
-            if adpalmap_config.run_mode == 'absorption':
-                
-                do_group = True
-                # Necessary if SoFiA is disabled
+            regular_sip = SiPar(
+                parameter_data=run_parameters["sip"],
+                sip_file_path=adpalmap_config.sip_par_file,
+                adpalmap_config=adpalmap_config, input_data=input_data,
+                ancillary_data=ancillary_data, sargs=args.sip_args,
+                number_list=number_list, id_number=id_number, pid=pid,
+            )
+            regular_sip.update_input_parameters()
+        except Exception as error:
+            regular_sip = None
+            logger.error(f"Could not prepare SIP for original sources: {error}")
+            result.add_execution({
+                "software_id": "SIP", "PID": pid,
+                "input_name": result.input_name, "input_path": result.input_path,
+                "mode": adpalmap_config.run_mode, "error": str(error),
+                "command": [], "outputs": {"images": [], "files": []},
+            })
+    else:
+        logger.info("'enable_sip' set to False. SIP for original sources skipped")
+
+    # Source selections are independent of SIP's switches and -id option. They
+    # describe the final scientific sources for later consumers (including Amase).
+    regular_catalogs = {}
+    regular_exclusions = {}
+    for index, mode in enumerate(modes):
+        original = originals.get(mode)
+        path = catalog_path(original) if original is not None else None
+        if not adpalmap_config.enable_sofia and regular_sip is not None:
+            catalogs = regular_sip.catalog_file
+            path = catalogs[index] if isinstance(catalogs, list) else catalogs
+        regular_catalogs[mode] = path
+        excluded = replacements.get(mode, set())
+        # A user-supplied catalog can have unrelated IDs. Never apply the mask's
+        # grouping correspondence to a different catalogue.
+        if original is not None and path is not None:
+            original_catalog = catalog_path(original)
+            if original_catalog is None or Path(path).resolve() != original_catalog.resolve():
+                excluded = set()
+        regular_exclusions[mode] = excluded
+        if original is not None and getattr(original, "last_exit_code", None) not in (None, 0):
+            path = None
+        for profile, source_path, selected in (
+            ("regular", path, None),
+            ("group", catalog_path(grouped_runs[mode][0]) if mode in grouped_runs else None,
+             grouped_runs[mode][1] if mode in grouped_runs else []),
+        ):
+            ids = selected
+            selection_error = ""
+            if profile == "regular" and source_path is not None:
                 try:
-                    adpalmap_sopar_abs
-                except NameError:
-                    adpalmap_sopar_abs = SoPar(
-                    parameter_data=run_parameters["sofia"]["absorption"],
-                    sofia_file_path=adpalmap_config.sofia_abs_file, 
-                    adpalmap_config=adpalmap_config,
-                    mode='absorption',
-                    pid = pid,
-                    sofia_threads=sofia_threads
-                    )
-                    adpalmap_sopar_abs.update_input_parameters(args.sofia_par, 
-                                                       input_data=input_data, 
-                                                       primary_beam=primary_beam, 
-                                                       mask=mask
-                                                       ) 
-                # Necessary if SIP is disabled
-                try:
-                    adpalmap_sipar
-                except NameError:
-                    try:
-                        adpalmap_sipar = SiPar(
-                            parameter_data=run_parameters["sip"],
-                            sip_file_path = adpalmap_config.sip_par_file, 
-                            adpalmap_config = adpalmap_config,
-                            input_data = input_data,  ancillary_data = ancillary_data,
-                            sargs = args.sip_args,
-                            number_list = number_list, id_number = id_number, pid = pid
-                            )   
-                    except RecoverableError as e:
-                        logger.warning(
-                            f"Group execution aborted. Error: {e}"
-                        )
-                        do_group = False
-                    except ValueError as e:
-                        raise  
-                    except Exception as e:
-                        raise     
-                
-                if do_group:
-                    Logger.raw("================================") 
-                    logger.info(
-                        f"Source Grouping start. Mode: absorption. Input data: {input_data}"
-                    )
-                    Logger.raw("================================")
-                    # Find the 3D mask from SoFiA-2
-                    abs_group_mask = adpalmap_group.find_mask_sofia(
-                        sopar=adpalmap_sopar_abs, mode="absorption"
-                    )
+                    ids = [sid for sid in catalog_source_ids(source_path) if sid not in excluded]
+                except (OSError, ValueError, KeyError) as error:
+                    selection_error = str(error)
+                    logger.warning(f"Could not read source selection: {error}")
+            if source_path is not None:
+                result.source_selections.append({
+                    "input_path": result.input_path, "mode": mode,
+                    "product_profile": profile, "catalog_path": str(source_path),
+                    "source_ids": ids, "excluded_source_ids": sorted(excluded) if profile == "regular" else [],
+                    "error": selection_error,
+                })
 
-                    if abs_group_mask:
-                        # Execute group and create a new mask
-                        group_mask = adpalmap_group.group_sofia_detections(
-                            input_data, abs_group_mask
-                        )
-                        if adpalmap_group.grouping_summary is not None:
-                            group_report.append(adpalmap_group.summary_report('absorption'))
-                        Logger.raw("================================")
-                        logger.info("Source Grouping finished")
-                        Logger.raw("================================")
-                        if group_mask is not None:
-                            # Update the parameters for execute SoFiA-2 again
-                            adpalmap_sopar_abs.update_group_parameters(
-                                group_mask,
-                                input_region_from_mask=getattr(
-                                    adpalmap_group, "input_region_from_mask", None
-                                ),
-                            )
-                            # Execute SoFiA-2 
-                            abs_sopar_group_report = adpalmap_sopar_abs.run_sofia()
-                            adpalmap_group.resolve_sofia_groups(
-                                abs_group_mask, adpalmap_sopar_abs, abs_sopar_group_report
-                            )
-                            group_report.append(abs_sopar_group_report)
-                            # Execute SIP
-                            abs_sip_group_report = adpalmap_sipar.run_sip(
-                                sopar=adpalmap_sopar_abs,
-                                product_profile="group"
-                            )
-                            adpalmap_sipar.cleanup_group_outputs(abs_sip_group_report)
-                            group_report.append(abs_sip_group_report)
-                            # SIP consumes the grouped SoFiA spectra and moment maps.
-                            adpalmap_sopar_abs.cleanup_group_outputs()
-                    else:
-                        logger.warning(
-                            "Group execution aborted. mode: 'absorption'"
-                        ) 
-           
-            elif adpalmap_config.run_mode == 'emission':
-                
-                do_group = True
-                try:
-                    adpalmap_sopar_emi
-                except NameError:
-                    adpalmap_sopar_emi = SoPar(
-                    parameter_data=run_parameters["sofia"]["emission"],
-                    sofia_file_path=adpalmap_config.sofia_emi_file, 
-                    adpalmap_config=adpalmap_config,
-                    mode='emission',
-                    pid = pid,
-                    sofia_threads=sofia_threads
-                    )
-                    adpalmap_sopar_emi.update_input_parameters(args.sofia_par, 
-                                                       input_data=input_data, 
-                                                       primary_beam=primary_beam, 
-                                                       mask=mask
-                                                       ) 
-                
-                try:
-                    adpalmap_sipar
-                except NameError:
-                    try:
-                        adpalmap_sipar = SiPar(
-                            parameter_data=run_parameters["sip"],
-                            sip_file_path = adpalmap_config.sip_par_file, 
-                            adpalmap_config = adpalmap_config,
-                            input_data = input_data,  ancillary_data = ancillary_data,
-                            sargs = args.sip_args,
-                            number_list = number_list, id_number = id_number, pid = pid
-                            )     
-                    except RecoverableError as e:
-                        logger.warning(
-                            f"Group execution aborted. Error: {e}"
-                        )
-                        do_group = False
-                    except ValueError as e:
-                        print(e)
-                        raise  
-                    except Exception as e:
-                        print(e)
-                        raise     
-                
-                if do_group:       
-                    Logger.raw("================================") 
-                    logger.info(
-                        f"Source Grouping start. Mode: emission. Input data: {input_data}"
-                    )
-                    Logger.raw("================================")
-                    # Find the 3D mask from SoFiA-2
-                    emi_group_mask = adpalmap_group.find_mask_sofia(
-                        sopar=adpalmap_sopar_emi, mode="emission"
-                    )
-                    
-                    if emi_group_mask:
-                        # Execute group and create a new mask
-                        group_mask = adpalmap_group.group_sofia_detections(
-                            adpalmap_sopar_emi.input_data, emi_group_mask
-                        )
-                        if adpalmap_group.grouping_summary is not None:
-                            group_report.append(adpalmap_group.summary_report('emission'))
-                        Logger.raw("================================")
-                        logger.info("Source Grouping finished")
-                        Logger.raw("================================")
-                        if group_mask is not None:
-                            # Update the parameters for execute SoFiA-2 again
-                            adpalmap_sopar_emi.update_group_parameters(
-                                group_mask,
-                                input_region_from_mask=getattr(
-                                    adpalmap_group, "input_region_from_mask", None
-                                ),
-                            )
-                            # Execute SoFiA-2
-                            emi_sopar_group_report = adpalmap_sopar_emi.run_sofia()
-                            adpalmap_group.resolve_sofia_groups(
-                                emi_group_mask, adpalmap_sopar_emi, emi_sopar_group_report
-                            )
-                            group_report.append(emi_sopar_group_report)
-                            # Execute SIP
-                            emi_sip_group_report = adpalmap_sipar.run_sip(
-                                sopar=adpalmap_sopar_emi,
-                                product_profile="group"
-                            )
-                            adpalmap_sipar.cleanup_group_outputs(emi_sip_group_report)
-                            group_report.append(emi_sip_group_report)
-                            # SIP consumes the grouped SoFiA spectra and moment maps.
-                            adpalmap_sopar_emi.cleanup_group_outputs()
-                    else:
-                        logger.warning(
-                            "Group execution aborted. mode: 'emission'"
-                        )    
+    # Future Amase integration point: all original/grouped SoFiA products and
+    # final source selections now exist, before either kind of SIP is executed.
+    for mode in modes:
+        if regular_sip is None:
+            break
+        original = originals.get(mode)
+        path = regular_catalogs[mode]
+        try:
+            sip_report = regular_sip.run_sip(
+                sopar=original if adpalmap_config.enable_sofia else None,
+                catalog=path, mode=mode,
+                excluded_source_ids=regular_exclusions[mode],
+                run=0 if mode == "emission" and len(modes) == 2 else -1,
+            )
+            result.add_execution(sip_report)
+        except Exception as error:
+            logger.error(f"SIP failed for original sources. Mode: {mode}. Error: {error}")
+            result.add_execution({
+                "software_id": "SIP", "PID": pid, "mode": mode,
+                "input_name": result.input_name, "input_path": result.input_path,
+                "error": str(error), "command": [],
+                "outputs": {"images": [], "files": []},
+            })
 
-            elif adpalmap_config.run_mode == 'both':
-                
-                do_group_absorption = True
-                try:
-                    adpalmap_sopar_abs
-                except NameError:
-                    adpalmap_sopar_abs= SoPar(
-                    parameter_data=run_parameters["sofia"]["absorption"],
-                    sofia_file_path=adpalmap_config.sofia_abs_file, 
-                    adpalmap_config=adpalmap_config,
-                    mode='absorption',
-                    pid = pid,
-                    sofia_threads=sofia_threads
-                    )
-                    adpalmap_sopar_abs.update_input_parameters(
-                        args.sofia_par, 
-                        input_data=input_data, 
-                        primary_beam=primary_beam, 
-                        mask=mask
-                    ) 
+    # enable_group owns BOTH remeasurement and SIP of groups, even with SIP off.
+    for mode, (grouped, eligible) in grouped_runs.items():
+        try:
+            group_sip = SiPar(
+                parameter_data=run_parameters["sip"],
+                sip_file_path=adpalmap_config.sip_par_file,
+                adpalmap_config=adpalmap_config, input_data=input_data,
+                ancillary_data=ancillary_data,
+                sargs=args.sip_args if adpalmap_config.enable_sip else None,
+                number_list=number_list, id_number=id_number, pid=pid,
+                resolve_catalog=False,
+            )
+            if adpalmap_config.enable_sip:
+                group_sip.update_input_parameters()
+            sip_report = group_sip.run_sip(
+                sopar=grouped, mode=mode, allowed_source_ids=eligible,
+                run=0 if mode == "emission" and len(modes) == 2 else -1,
+                product_profile="group",
+            )
+            result.add_execution(sip_report, is_group=True)
+            # Priority 2: reconsider product retention after Amase integration.
+            # group_sip.cleanup_group_outputs(sip_report)
+            # grouped.cleanup_group_outputs()
+        except Exception as error:
+            logger.error(f"SIP failed for grouped sources. Mode: {mode}. Error: {error}")
+            result.add_execution({
+                "software_id": "SIP", "PID": pid, "mode": mode,
+                "input_name": result.input_name, "input_path": result.input_path,
+                "error": str(error), "command": [],
+                "outputs": {"images": [], "files": []},
+            }, is_group=True)
 
-                do_group_emission = True
-                try:
-                    adpalmap_sopar_emi
-                except NameError:
-                    adpalmap_sopar_emi = SoPar(
-                    parameter_data=run_parameters["sofia"]["emission"],
-                    sofia_file_path=adpalmap_config.sofia_emi_file, 
-                    adpalmap_config=adpalmap_config,
-                    mode='emission',
-                    pid = pid,
-                    sofia_threads=sofia_threads
-                    )
-                    adpalmap_sopar_emi.update_input_parameters(args.sofia_par, 
-                                                       input_data=input_data, 
-                                                       primary_beam=primary_beam, 
-                                                       mask=mask,
-                                                       run=0
-                                                       )                 
-
-                try:
-                    adpalmap_sipar
-                except NameError:
-                    try:
-                        adpalmap_sipar = SiPar(
-                            parameter_data=run_parameters["sip"],
-                            sip_file_path = adpalmap_config.sip_par_file, 
-                            adpalmap_config = adpalmap_config,
-                            input_data = input_data,  ancillary_data = ancillary_data,
-                            sargs = args.sip_args,
-                            number_list = number_list, id_number = id_number, pid = pid
-                            )   
-                    except RecoverableError as e:
-                        logger.warning(
-                        f"SIP catalog not available. "
-                        f"Absorption group will be skipped. Error: {e}"
-                        )
-                        do_group_absorption = False
-                    except ValueError as e:
-                        raise  
-                    except Exception as e:
-                        raise     
-         
-                if do_group_absorption:
-                    #Logger.raw("================================") 
-                    logger.info(
-                        f"Source Grouping start. Mode: absorption. Input data: {input_data}"
-                    )
-                    #Logger.raw("================================")
-                    # Find the 3D mask from SoFiA-2
-                    abs_group_mask = adpalmap_group.find_mask_sofia(
-                        sopar=adpalmap_sopar_abs, mode="absorption"
-                    )
-                    if abs_group_mask:
-                        # Execute group and create a new mask
-                        group_mask = adpalmap_group.group_sofia_detections(
-                            adpalmap_sopar_abs.input_data, abs_group_mask
-                        )
-                        if adpalmap_group.grouping_summary is not None:
-                            group_report.append(adpalmap_group.summary_report('absorption'))
-                        #Logger.raw("================================")
-                        logger.info("Source Grouping finished")
-                        #Logger.raw("================================")
-                        if group_mask is not None:
-                            # Update the parameters for execute SoFiA-2 again
-                            adpalmap_sopar_abs.update_group_parameters(
-                                group_mask,
-                                input_region_from_mask=getattr(
-                                    adpalmap_group, "input_region_from_mask", None
-                                ),
-                            )
-                            # Execute SoFiA-2
-                            abs_sopar_group_report = adpalmap_sopar_abs.run_sofia()
-                            adpalmap_group.resolve_sofia_groups(
-                                abs_group_mask, adpalmap_sopar_abs, abs_sopar_group_report
-                            )
-                            group_report.append(abs_sopar_group_report)
-                            # Execute SIP
-                            abs_sip_group_report = adpalmap_sipar.run_sip(
-                                sopar=adpalmap_sopar_abs,
-                                product_profile="group"
-                            )
-                            adpalmap_sipar.cleanup_group_outputs(abs_sip_group_report)
-                            group_report.append(abs_sip_group_report)
-                            # SIP consumes the grouped SoFiA spectra and moment maps.
-                            adpalmap_sopar_abs.cleanup_group_outputs()
-
-                
-                if do_group_emission:
-                    #Logger.raw("================================") 
-                    logger.info(
-                        f"Source Grouping start. Mode: emission. Input data: {input_data}"
-                    )
-                    #Logger.raw("================================")
-                    # Find the 3D mask from SoFiA-2
-                    emi_group_mask = adpalmap_group.find_mask_sofia(
-                        sopar=adpalmap_sopar_emi, mode="emission"
-                    )
-                    
-                    if emi_group_mask:
-                        # Execute group and create a new mask
-                        group_mask = adpalmap_group.group_sofia_detections(
-                            adpalmap_sopar_emi.input_data, emi_group_mask
-                        )
-                        if adpalmap_group.grouping_summary is not None:
-                            group_report.append(adpalmap_group.summary_report('emission'))
-                        #Logger.raw("================================")
-                        logger.info("Source Grouping finished")
-                        #Logger.raw("================================")
-                        if group_mask is not None:
-                            # Update the parameters for execute SoFiA-2 again
-                            adpalmap_sopar_emi.update_group_parameters(
-                                group_mask,
-                                input_region_from_mask=getattr(
-                                    adpalmap_group, "input_region_from_mask", None
-                                ),
-                            )
-                            # Execute SoFiA-2
-                            emi_sopar_group_report = adpalmap_sopar_emi.run_sofia(run=0)
-                            adpalmap_group.resolve_sofia_groups(
-                                emi_group_mask, adpalmap_sopar_emi, emi_sopar_group_report
-                            )
-                            group_report.append(emi_sopar_group_report)
-                            # Execute SIP
-                            emi_sip_group_report = adpalmap_sipar.run_sip(
-                                sopar=adpalmap_sopar_emi,
-                                run=0,
-                                product_profile="group"
-                            )
-                            adpalmap_sipar.cleanup_group_outputs(emi_sip_group_report)
-                            group_report.append(emi_sip_group_report)
-                            # SIP consumes the grouped SoFiA spectra and moment maps.
-                            adpalmap_sopar_emi.cleanup_group_outputs()
-
-        except Exception as e:    
-            logger.error(f"Unexpected error trying to group sources: {e}. Group execution aborted")
-            Logger.raw(format_exc())
-            pass   
-
-    else: 
-        group_report = []
-        f"'enable_sip' set to {adpalmap_config.enable_group}. Group execution skipped"
-    ##############################################################################################
-
-    if (
-        adpalmap_config.enable_sofia == False and 
-        adpalmap_config.enable_sip == False and
-        adpalmap_config.enable_group == False
-    ):
-
-        empty_report = {
-            "software_id": "TAP",
-            "PID": pid,
-            "input_name": input_data.stem if input_data else f"dataset_{id_number}",
-            "input_path": str(input_data) if input_data else None,
-            "mode": "download_only",
-            "log_path": "",
-            "error": "",
-            "outputs": {"images": [], "files": []}
-        }
-        return ([empty_report], [], [], [])
-
-    return sofia_report, sip_report, qa_report, group_report
+    if not any((adpalmap_config.enable_sofia, adpalmap_config.enable_sip,
+                adpalmap_config.enable_group)):
+        result.add_execution({
+            "software_id": "TAP", "PID": pid,
+            "input_name": result.input_name, "input_path": result.input_path,
+            "mode": "download_only", "log_path": "", "error": "",
+            "outputs": {"images": [], "files": []},
+        })
+    return result
 
 
 def main():
