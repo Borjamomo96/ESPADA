@@ -1674,24 +1674,22 @@ def main():
     ##############################################################################################
       
         cpu_cores = multiprocessing.cpu_count()
-        
-        if adpalmap_config.num_cores is not None:
-            if adpalmap_config.num_cores > cpu_cores:
-                logger.warning(
-                    "The number of cores indicated is greater than the number of cores available "
-                    f"in the CPU. The number of cores has been assigned as: {cpu_cores}. "
-                )
-                max_cores = int(cpu_cores)
-            else:
-                max_cores = adpalmap_config.num_cores
+        configured_cores = adpalmap_config.num_cores
 
-        else:
+        # Config guarantees a positive integer or None. Resolve only the
+        # hardware-dependent limit here.
+        if configured_cores is None:
             max_cores = cpu_cores
+        elif configured_cores > cpu_cores:
+            logger.warning(
+                "The number of cores indicated is greater than the number of cores available "
+                f"in the CPU. The number of cores has been assigned as: {cpu_cores}. "
+            )
+            max_cores = cpu_cores
+        else:
+            max_cores = configured_cores
 
-        reserved_cores = 0
-        available_cores = max_cores - reserved_cores 
-
-        max_workers = calculate_workers(data_pack_list, available_cores)
+        max_workers = calculate_workers(data_pack_list, max_cores)
         debug_in_process = os.environ.get("ESPADA_DEBUG_IN_PROCESS") == "1"
 
         if max_workers < 1:

@@ -164,46 +164,50 @@ class Config(dict):
         """ returns always the same instance of the class. """
         if Config._instance is None:
             Config._instance =  super().__new__(cls)
+            Config._configured = False
         return Config._instance
 
 
     def __init__(self, config_path=None, config_par=None, reconfigure=False, **kwargs):
         """
-        Reads the specified config file and creates a configuration object.
-        
-        The configuration is performed only once, the first time it is called, unless you pass reconfigure=True.
+        Load a complete configuration or reuse the configured singleton.
+
+        After a successful load, calls without reconfigure=True return the
+        current configuration without rereading files or applying overrides.
+        Reconfiguration validates fresh values before replacing the contents
+        of the same object. If it fails, the previous configuration is retained.
 
         Parameters
         ----------
-        config_path: str, default None
-            Path to the configuration file. If None, it will display an error.
-
-        Returns
-        -------
-        self
-
-        Attributes
-        ----------
-        Different configuration parameters such as database path, log format, server
-        for data download from remote sources, etc.
+        config_path : str or pathlib.Path, optional
+            Complete YAML configuration. If omitted on a load, use the package default.
+        config_par : dict, optional
+            Overrides applied to the selected YAML before validation.
+        reconfigure : bool, default False
+            Reload and replace the configuration, preserving the instance identity.
+            Required parameters must be present in the new configuration; they
+            are not inherited from the previous one.
         """
 
-        #The dict constructor is used and every key phrase in the .yaml file become an attribute of this class
-        super(Config, self).__init__(**kwargs)
-        # Ensure future dictionary access or new keys are mirrored in instance attributes.
-        self.__dict__ = self # Load config file and set attributes
-        
-        if reconfigure or not Config._configured:
-            self.configure(config_path=config_path, config_par=config_par, **kwargs)
+        if Config._configured and not reconfigure:
+            return
 
-        #Check the parameter from the config.yaml
-        self.check_config_par()
+        # Bypass the singleton constructor to validate an independent candidate.
+        # Loading directly into self would mix old and new parameters on failure.
+        candidate = dict.__new__(type(self))
+        dict.__init__(candidate, **kwargs)
+        candidate.__dict__ = candidate
+        candidate.configure(config_path=config_path, config_par=config_par, **kwargs)
+        candidate.check_config_par()
+        candidate.input_logic()
+        candidate.init_directory()
 
-        #Check the logic for the input parameters
-        self.input_logic()
-
-        # Create the global directory for the run
-        self.init_directory()
+        # Commit only after loading, validation and directory setup have succeeded.
+        # Keep existing references and attribute/dictionary access synchronized.
+        self.__dict__ = self
+        self.clear()
+        self.update(candidate)
+        Config._configured = True
 
 
     def configure(self, config_path=None, config_par=None, **kwargs):
@@ -328,6 +332,19 @@ class Config(dict):
                 f"'{self.config_path.name}': {param_list}"
             )
 
+        # bool is a subclass of int, but is not a valid core count.
+        if isinstance(self.num_cores, bool):
+            raise ValueError(
+                "The parameter 'num_cores' must be an integer or None; "
+                f"boolean values are not allowed. Value provided: {self.num_cores!r}."
+            )
+
+        if isinstance(self.num_cores, int) and self.num_cores < 1:
+            raise ValueError(
+                "The parameter 'num_cores' must be greater than or equal to 1 "
+                f"or None. Value provided: {self.num_cores!r}."
+            )
+
         # Grouping settings require explicit values, even when grouping is disabled.
         if self.overlap_mode not in ('flux', 'absflux', 'area'):
             raise ValueError(
@@ -382,7 +399,7 @@ class Config(dict):
 
         for param in unexpected_params:
             raise ValueError(
-                f"Unexpected parameter '{param}' found in config.yaml. It will be ignored."
+                f"Unexpected parameter '{param}' found in config.yaml."
             )
             #delattr(self, param)         
 
