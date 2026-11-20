@@ -283,7 +283,8 @@ Common values:
 
 ### `download_par.yaml`
 
-`download_par.yaml` configures the `datap` module. It is used only when `enable_tap_service: True`.
+`download_par.yaml` configures the `datap` module when `enable_tap_service: True`.
+Local reprocessing of compressed PB/masks also reads its cleanup setting, without connecting to TAP.
 
 It contains three main groups:
 
@@ -298,11 +299,55 @@ It contains three main groups:
 
 3. **Download settings**
    - `data_dir`: destination for downloaded data.
-   - `remove_compressed_file`: remove extracted compressed archive files after processing.
-   - `remove_archive_mask`: remove the original floating-point archive mask after creating the integer mask required by SoFiA-2.
+   - `remove_uncompressed_file`: defaults to `True`. After all dataset workers finish, remove extracted primary-beam/mask copies (including integer masks) if their original `.fits.gz` inputs still exist. Compressed originals and inputs supplied only as `.fits` are retained. Set `False` to reuse extracted copies on later runs.
    - `dryrun`: inspect download size and URLs without downloading.
    - `print_urls`: print download URLs.
    - `filename_must_include`: restrict downloads to URLs containing specific strings.
+
+The common `query_par` options `public` and `published` accept `True`, `False`
+or `null`. An empty YAML value (for example, `published:`) is equivalent to
+`published: null`; quoted strings such as `"null"` are not accepted.
+`public: True` selects public observations, `False` selects proprietary observations,
+and `null` adds no access-rights filter. The download stage still excludes
+proprietary data, and explicit restrictions in `search_dict` or raw ADQL still apply.
+For `keysearch`, `published: True` selects rows with `publication_year`, `False`
+selects rows without it, and `null` keeps both. Other query modes currently do
+not apply this publication filter. These options are independent of each other.
+
+For equivalent Stokes-I spectral cubes (same Member OUS UID, target and SPW),
+ESPADA automatically prefers `cube.I.selfcal.pbcor.fits` when available, otherwise
+it selects `cube.I.pbcor.fits`. Only the selected version is downloaded and
+processed; the choice is logged separately for each product, including in `dryrun`.
+An error downloading a selected selfcal cube uses the usual mirror recovery and
+does not silently substitute the standard cube.
+
+Continuum, primary-beam and mask products are matched to the selected calibration
+variant (`mfs.I.selfcal.pbcor`, `cube.I.selfcal.pb`, `cube.I.selfcal.mask` for selfcal).
+Matching uses complete FITS names rather than substring matches, so cubes and PBs
+cannot be confused. Missing selfcal auxiliaries are reported and left unset;
+standard-calibration auxiliaries are not substituted. If both `.fits` and `.fits.gz`
+are available for a PB/mask, the compressed original is preferred.
+
+`filename_must_include` remains a literal filter applied before this preference.
+Use target names and/or SPW identifiers to allow both calibration variants.
+Requiring `selfcal` excludes standard-only products; requiring the literal
+`cube.I.pbcor` excludes selfcal products.
+
+Before downloading, product discovery queries each unique Member OUS UID separately,
+including in `dryrun` mode. Each request logs its UID, progress, mirror, attempt and
+result. Temporary connection/timeout errors and HTTP 408/429/500/502/503/504 responses
+are tried up to three times per mirror, with waits of 2 and 4 seconds. If necessary,
+ESPADA switches mirrors with a fresh ALMA client and preserves the download directory.
+Authenticated runs authenticate the new client too; Astroquery may prompt again if
+the credentials are not stored. Invalid queries, authentication errors and other
+permanent failures stop immediately.
+
+Successful UID results stay in memory during that execution and are not requested
+again while recovering a later UID. There is no additional persistent metadata cache:
+after restarting ESPADA, product discovery runs again. A UID that fails on every mirror
+aborts the run with its identifier and progress, before downloading an incomplete set.
+The existing Astroquery cache and partial-file continuation remain responsible for
+resuming downloads. These retries cover product discovery, not the initial TAP query.
 
 Example proposal query:
 
@@ -590,7 +635,19 @@ enable_tap_service: False
 input_file: espada_run/espada_input_file.txt
 ```
 
-Keeping extracted primary-beam and converted mask files can also avoid repeated downloads and conversions in later runs.
+The generated list retains the original primary-beam and mask paths, including `.fits.gz`.
+Local `input_data_set` and `input_file` accept `.fits.gz` in the primary-beam and mask
+positions; scientific cubes and continuum inputs still use `.fits`.
+Each dataset reuses or extracts its PB/mask copies just before original/grouped SoFiA
+and QA need them. Floating-point masks are converted to integer masks without deleting
+their originals. SIP-only and download-only runs do not extract these files.
+Cleanup runs after all workers finish, including on processing errors; compressed
+originals remain available for subsequent TAP downloads or local reprocessing.
+With cleanup at the end of the run, extracted copies can accumulate until all datasets finish.
+
+When migrating older download configurations, replace `remove_compressed_file` with
+`remove_uncompressed_file: True` and remove `remove_archive_mask`. The new setting
+has different semantics; legacy parameters produce an explicit migration error.
 
 ## Known limitations
 
@@ -610,7 +667,7 @@ Keeping extracted primary-beam and converted mask files can also avoid repeated 
 | SoFiA or SIP fails immediately | Confirm that `sofia` and `sofia_image_pipeline` are installed and callable from the same environment. |
 | HTML report misses SoFiA EPS diagnostic plots | Install Ghostscript and re-run report generation. |
 | TAP run downloads more data than expected | Use `filename_must_include`, `dryrun: True`, and `print_urls: True` to inspect the selected products first. |
-| Re-running a TAP dataset downloads files again | Reuse `espada_input_file.txt` with `enable_tap_service: False`, or keep extracted/converted files from the previous run. |
+| Re-running a TAP dataset downloads files again | Preserve the original archive files (compressed PB/masks are now always retained), or reuse `espada_input_file.txt` with `enable_tap_service: False`. |
 | SIP output is incorrect in `both` mode | Do not manually provide a single `catalog_file` list for `both`; run SoFiA through ESPADA or use separate `emission`/`absorption` runs. |
 
 ## Acknowledgements

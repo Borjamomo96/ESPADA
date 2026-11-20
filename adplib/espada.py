@@ -4,6 +4,10 @@ Contact: Borja Montoro Molina (borjamomo96@gmail.com)
 #Configuration
 from adplib.exceptions import RecoverableError, ConfigurationError
 from adplib.config import Config, load_run_parameters
+from adplib.tap.ancillary import (
+    prepare_ancillary, ancillary_cleanup_candidates, cleanup_ancillary,
+    load_cleanup_policy,
+)
 from adplib.workflow import (
     DatasetResult, catalog_path, catalog_source_ids, grouped_source_selection,
 )
@@ -875,6 +879,10 @@ def process_data(id_number,
     from adplib.sip.sipargs import SiPar
     from adplib.group import group
 
+    # PB/masks are consumed by original/grouped SoFiA and QA, not by SIP alone.
+    if adpalmap_config.enable_sofia or adpalmap_config.enable_group:
+        primary_beam, mask = prepare_ancillary(primary_beam, mask)
+
     
     ##############################################################################################
     # Run SoFia
@@ -1273,6 +1281,7 @@ def main():
     worker_exceptions = []
     adpalmap_config = None
     adpalmap_datap = None
+    ancillary_cleanup = {}
 
     start = 0
     start_date = 0
@@ -1440,6 +1449,17 @@ def main():
         complete_pack_list = data_pack_list
         number_list = list(range(len(data_pack_list)))
 
+        if adpalmap_config.enable_sofia or adpalmap_config.enable_group:
+            candidates = ancillary_cleanup_candidates(complete_pack_list)
+            if candidates:
+                remove_uncompressed = (
+                    adpalmap_datap.download_par["remove_uncompressed_file"]
+                    if adpalmap_datap is not None else
+                    load_cleanup_policy(adpalmap_config.download_par_file)
+                )
+                if remove_uncompressed:
+                    ancillary_cleanup = candidates
+
 
         if adpalmap_config.enable_tap_service and complete_pack_list:
             input_file_path = adpalmap_config.output_dir / "espada_input_file.txt"
@@ -1447,6 +1467,7 @@ def main():
                 f.write("# Auto-generated input file from ESPADA run with TAP service\n")
                 f.write("# Format: dataset_id: cube_path primary_beam_path mask_path continuum_path\n")
                 f.write("# Empty fields are represented as \"\"\n")
+                f.write("# PB/mask paths retain original .fits.gz files; copies are prepared on demand.\n")
                 for idx, (cube, pb, mask, continuum) in enumerate(complete_pack_list, start=1):
                     cube_str = str(cube) if cube else '""'
                     pb_str = str(pb) if pb else '""'
@@ -1648,6 +1669,17 @@ def main():
     finally:
 
     ##############################################################################################
+        # Wait before cleanup, including when a worker or the main loop failed.
+        workers_stopped = True
+        try:
+            if 'pool' in locals() and pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+        except Exception as e:
+            workers_stopped = False
+            current_logger.warning(f"Could not wait for workers; retaining ancillary copies: {e}")
+        if workers_stopped and ancillary_cleanup:
+            cleanup_ancillary(ancillary_cleanup)
+
         html_path = None
         raw_log_path = Logger.get_log_filename() if log_flag else None
 
@@ -1709,13 +1741,6 @@ def main():
             adpalmap_report.inject_organized_log(organized_log_path, html_path, json_path)
 
     ##############################################################################################
-        # Shutdown of the ProcessPoolExecutor if it exists
-        try:
-            if 'pool' in locals() and pool is not None:
-                pool.shutdown(wait=True, cancel_futures=True)
-        except Exception as e:
-            logger.debug(f"Error shutting down pool: {e}")
-        
         # Stop QueueListener before anything else
         if queue_listener is not None:
             try:

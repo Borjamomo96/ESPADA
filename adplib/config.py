@@ -117,18 +117,19 @@ def parse_single_dataset(data_set, id):
 
 def validate_fits_files(data_set_list, id_list):
     """
-    Checks that the files are not empty and are .fits. Return the same 
+    Check existing FITS inputs (.fits.gz also allowed for PB/masks). Return the same
     list with each element converted to a Path object.
     """
     data_set_list_path = []
     for id, data_set in zip(id_list, data_set_list):
         new_dataset = []
-        for file in data_set:
+        for index, file in enumerate(data_set):
             if file:  
                 # Make sure the path is expanded.
                 expanded_file = os.path.expanduser(file) if isinstance(file, str) else file
                 
-                if not str(expanded_file).endswith(".fits"):
+                extensions = (".fits", ".fits.gz") if index in (1, 2) else (".fits",)
+                if not str(expanded_file).endswith(extensions):
                     raise ValueError(
                         f"Input file '{expanded_file}' is not a FITS file. "
                     )

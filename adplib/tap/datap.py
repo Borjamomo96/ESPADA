@@ -1,12 +1,13 @@
 import re
 import numpy as np
-import gzip
-import shutil
 import re
 import os
 import sys
+import time
 import pandas as pd
+import requests
 from pathlib import Path
+from urllib.parse import urlsplit
 import yaml
 
 # astropy
@@ -16,7 +17,7 @@ from astropy.coordinates import name_resolve
 from astropy.coordinates import SkyCoord
 from astropy import units as u
 from astropy import constants as const
-from astropy.io import fits
+from astropy.table import vstack
 import io
 from contextlib import redirect_stdout
 
@@ -29,6 +30,7 @@ from pyvo.dal import tap
 
 # Logger:
 from adplib.logger import Logger
+from adplib.tap.ancillary import cleanup_enabled
 logger = Logger.get_logger()
 
 VALID_KEYWORDS_STR = ('obs_publisher_did', 'obs_collection', 'facility_name', 'instrument_name', 
@@ -60,41 +62,81 @@ def capture_output(input):
     Logger.echo(output)
 
 
+def _archive_filename(url):
+    return Path(urlsplit(str(url)).path).name
+
+
+def _cube_product(url):
+    """Parse equivalent ALMA cubes without conflating target/SPW/Stokes or suffixes."""
+    return re.fullmatch(
+        r"(?P<prefix>.+)\.cube\.(?P<stokes>I)\."
+        r"(?P<selfcal>selfcal\.)?pbcor\.fits(?P<compressed>\.gz)?",
+        _archive_filename(url),
+    )
+
+
+def select_cube_products(data_table, filename_must_include):
+    """Prefer selfcal per equivalent filename among products admitted by filters.
+
+    The prefix contains the Member OUS UID, target and SPW. Removing only the
+    calibration marker preserves every other part of the product identity.
+    """
+    selected = {}
+    for index, url in enumerate(data_table['access_url']):
+        product = _cube_product(url)
+        if product is None or not all(token in str(url) for token in filename_must_include):
+            continue
+        key = (product['prefix'], product['stokes'])
+        rank = (bool(product['selfcal']), not bool(product['compressed']))
+        previous = selected.get(key)
+        if previous is None or rank > previous[0]:
+            selected[key] = (rank, index)
+    for rank, index in selected.values():
+        name = _archive_filename(data_table['access_url'][index])
+        if rank[0]:
+            logger.info(f"Selected selfcal cube: {name} (preferred over its standard counterpart).")
+        else:
+            logger.info(
+                f"Selected standard cube: {name}; no selfcal counterpart "
+                "is available among the products matching filename_must_include."
+            )
+    return data_table[[index for _, index in selected.values()]]
+
+
 def get_ancillary_names(pbcor_url):
-    """
-    Build expected ancillary-file URL patterns from a pbcor cube URL.
-
-    Parameters
-    ----------
-    pbcor_url : str
-        Access URL for a cube.I.pbcor product.
-
-    Returns
-    -------
-    dict or None
-        Expected continuum, primary-beam, and mask URL patterns.
-    """
-
-    marker = 'cube.I.pbcor'
-    marker_pos = pbcor_url.find(marker)
-    
-    if marker_pos == -1:
-        logger.error(f"URL '{pbcor_url}' does not contain '{marker}'")
+    """Build exact ancillary stems for the cube's own calibration variant."""
+    product = _cube_product(pbcor_url)
+    if product is None:
+        logger.error(f"Unsupported ALMA pbcor cube name: {pbcor_url}")
         return None
-    
-    # Extract from the start through the end of 'cube.I.pbcor'.
-    # marker_pos is the position where 'c' starts.
-    # len(marker) is the length of 'cube.I.pbcor'.
-    base_pattern = pbcor_url[:marker_pos + len(marker)]
-    
-    # Generate patterns for ancillary files.
-    aux_names = {
-        'continuum': base_pattern.replace('cube.I.pbcor', 'mfs.I.pbcor'),
-        'primary_beam': base_pattern.replace('cube.I.pbcor', 'cube.I.pb'),
-        'mask': base_pattern.replace('cube.I.pbcor', 'cube.I.mask')
+    prefix = product['prefix']
+    stokes = product['stokes']
+    variant = product['selfcal'] or ''
+    return {
+        'continuum': f'{prefix}.mfs.{stokes}.{variant}pbcor',
+        'primary_beam': f'{prefix}.cube.{stokes}.{variant}pb',
+        'mask': f'{prefix}.cube.{stokes}.{variant}mask',
     }
-    
-    return aux_names
+
+
+def get_ancillary_urls(pbcor_url, urls):
+    """Match exact FITS names; never substitute another calibration variant.
+
+    Prefer a compressed original when both .fits and .fits.gz are available.
+    Matching a complete stem avoids treating .pbcor itself as a .pb product.
+    """
+    names = get_ancillary_names(pbcor_url)
+    if names is None:
+        return {}
+    available = {}
+    for url in urls:
+        name = _archive_filename(url)
+        for kind, stem in names.items():
+            if name in (stem + '.fits', stem + '.fits.gz'):
+                previous = available.get(kind)
+                if previous is None or name.endswith('.gz'):
+                    available[kind] = str(url)
+    return available
 
 
 def get_ancillary_patterns(dl_link_list):
@@ -111,68 +153,6 @@ def get_ancillary_patterns(dl_link_list):
                 ancillary_patterns.append(pattern)
     
     return list(set(ancillary_patterns))
-
-
-def mask_float2int(file_path, remove_archive_mask=False, from_downloadmask=False):
-    """
-    Create an integer FITS mask when the provided mask uses floating-point data.
-
-    Parameters
-    ----------
-    file_path : str or pathlib.Path
-        Path to the input FITS mask.
-    remove_archive_mask : bool, optional
-        Remove the original mask file after creating or finding the integer copy.
-    from_downloadmask : bool, optional
-        Flag used to tailor error logging for archive-downloaded masks.
-
-    Returns
-    -------
-    pathlib.Path or str
-        Path to the integer mask, the original path if no conversion is needed,
-        or an empty string if conversion fails.
-    """
-
-    file_path = Path(file_path)
-    new_file_path = file_path.with_name(file_path.stem + '_int' + file_path.suffix)
-    
-    # Check if the integer mask already exists
-    if new_file_path.exists():
-        logger.info(f"Found cached mask integer file '{new_file_path}'")
-        if remove_archive_mask:
-            file_path.unlink()
-            logger.info(f"Mask archive file deleted: '{file_path}'")
-        return new_file_path
-
-    try:
-        with fits.open(file_path) as hdul:
-            data = hdul[0].data
-            header = hdul[0].header
-
-            if data.dtype.kind == 'f':
-                int_data = np.round(data).astype(np.int16)
-                header['BITPIX'] = 16
-                new_hdu = fits.PrimaryHDU(data=int_data, header=header)
-                new_hdu.writeto(new_file_path, overwrite=True)
-                logger.info(
-                    f"Integer-type version of the mask '{file_path}' has been created: "
-                    f"{new_file_path}"
-                )
-                if remove_archive_mask:
-                    file_path.unlink()
-                    logger.info(f"Mask archive file deleted: '{file_path}'")
-                return new_file_path
-            else:
-                return file_path
-    except Exception as e:
-        logger.error(
-            f"Mask conversion to integer failed. File: {file_path}. Error: {e}. \n"
-            "Check that the mask has been fully downloaded. Sometimes an incomplete "
-            "download of one of the files from a previous run causes it to be detected "
-            "as fully downloaded in subsequent runs when it is not, which leads to "
-            "subsequent critical errors."
-            )
-        return ""
 
 
 class datap(dict): 
@@ -358,6 +338,132 @@ class datap(dict):
         return url
 
 
+    @staticmethod
+    def _transient_product_error(error):
+        """Recognise transport/temporary HTTP failures, including PyVO wrappers."""
+        pending = [error]
+        seen = set()
+        transient = False
+        while pending:
+            current = pending.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            if isinstance(current, requests.exceptions.SSLError):
+                return False
+            response = getattr(current, "response", None)
+            status = getattr(response, "status_code", None) or getattr(current, "code", None)
+            if status:
+                if status not in (408, 429, 500, 502, 503, 504):
+                    return False
+                transient = True
+            elif isinstance(current, (requests.ConnectionError, requests.Timeout,
+                                      requests.exceptions.ChunkedEncodingError,
+                                      ConnectionError, TimeoutError)):
+                transient = True
+            for name in ("cause", "__cause__", "__context__"):
+                cause = getattr(current, name, None)
+                if isinstance(cause, BaseException):
+                    pending.append(cause)
+        return transient
+
+
+    def _product_client(self, server_url):
+        """Use fresh DataLink discovery on mirror changes, retaining download settings."""
+        if server_url == self.server_address:
+            return self.alma
+        client = Alma()
+        client.archive_url = server_url
+        client.cache_location = self.alma.cache_location
+        client.TIMEOUT = self.alma.TIMEOUT
+        if self.credentials:
+            # Do not silently fall back to an anonymous client for private data.
+            # Astroquery reuses its keyring or prompts if the password was not stored.
+            logger.info(f"Authenticating ALMA product client for {server_url}")
+            client.login(self.alma.USERNAME, store_password=self.stored_credentials)
+        return client
+
+
+    def _get_product_info_with_fallback(self, uids):
+        """Query products one UID at a time; retry only failed, transient requests.
+
+        Completed tables remain in memory for this run. There is no persistent
+        metadata cache; Astroquery's existing download cache/resume is unchanged.
+        """
+        uids = list(dict.fromkeys(uids))
+        tables = []
+        attempts = 3
+        logger.info(f"Querying ALMA product information for {len(uids)} unique Member OUS UIDs.")
+        for index, uid in enumerate(uids, start=1):
+            completed = False
+            last_error = None
+            for server_name, server_url in self._ordered_alma_servers():
+                client = None
+                for attempt in range(1, attempts + 1):
+                    logger.info(
+                        f"ALMA products UID {index}/{len(uids)} ({uid}): "
+                        f"{server_name} ({server_url}), attempt {attempt}/{attempts}; "
+                        "requesting product list and expanding archive packages."
+                    )
+                    try:
+                        if client is None:
+                            client = self._product_client(server_url)
+                        table = client.get_data_info([uid], expand_tarfiles=True)
+                        if table is None:
+                            raise ValueError(f"ALMA returned no product table for UID {uid}.")
+                    except Exception as error:
+                        if not self._transient_product_error(error):
+                            logger.error(
+                                f"ALMA products UID {index}/{len(uids)} ({uid}): "
+                                f"non-retryable failure on {server_name}: {error}. "
+                                "Stopping without proceeding to downloads."
+                            )
+                            raise
+                        last_error = error
+                        logger.warning(
+                            f"ALMA products UID {index}/{len(uids)} ({uid}): "
+                            f"attempt {attempt}/{attempts} on {server_name} failed: {error}"
+                        )
+                        if attempt < attempts:
+                            delay = 2 ** attempt
+                            logger.info(
+                                f"ALMA products UID {index}/{len(uids)} ({uid}): "
+                                f"retrying {server_name} in {delay} seconds."
+                            )
+                            time.sleep(delay)
+                        else:
+                            logger.warning(
+                                f"ALMA products UID {index}/{len(uids)} ({uid}): "
+                                f"{server_name} attempts exhausted; trying the next "
+                                "available mirror, if any. Completed UIDs will not be repeated."
+                            )
+                        continue
+                    tables.append(table)
+                    self.alma = client
+                    self.server_address = server_url
+                    logger.info(
+                        f"ALMA products UID {index}/{len(uids)} ({uid}): "
+                        f"completed on {server_name}, {len(table)} product rows."
+                    )
+                    if not len(table):
+                        logger.warning(f"ALMA returned an empty product list for UID {uid}.")
+                    completed = True
+                    break
+                if completed:
+                    break
+            if not completed:
+                raise RuntimeError(
+                    f"Could not retrieve ALMA products for UID {index}/{len(uids)} "
+                    f"({uid}) from any archive mirror after {attempts} attempts per mirror. "
+                    f"{index - 1} UIDs completed in memory; stopping without proceeding "
+                    f"to downloads. Last error: {last_error}"
+                ) from last_error
+        if not tables:
+            raise ValueError("No Member OUS UIDs were provided for product discovery.")
+        logger.info(f"ALMA product information complete: {len(uids)}/{len(uids)} UIDs.")
+        return vstack(tables, metadata_conflicts="silent")
+
+
     def _download_files_with_fallback(self, link_list, label):
         """
         Download files, retrying known ALMA archive mirrors if one dataPortal fails.
@@ -512,33 +618,11 @@ class datap(dict):
         
     
         #Fits only and phrase within the file to download
-        data_table = self.alma.get_data_info(
-            list(uids_list), expand_tarfiles=True
-        )
+        data_table = self._get_product_info_with_fallback(list(uids_list))
 
         ##############################################################################################
         # MAIN FILES
-        patterns = ['cube.I.pbcor']
-        # This list avoids conflicts with PB and mask files that could be .fits as well
-        exclude_patterns = [] # Caution, this list will also  be applied to ancillary files
-
-        if patterns:
-            dl_table = data_table[
-                [i for i, v in enumerate(data_table['access_url'])
-                    if (
-                        any((pat in v) for pat in patterns)
-                        and all(fmi in v for fmi in self.download_par['filename_must_include'])
-                        and not any(ex_pat in v for ex_pat in exclude_patterns)
-                    )]
-            ]
-        else:
-            dl_table = data_table[
-                [i for i, v in enumerate(data_table['access_url'])
-                    if (
-                        all(fmi in v for fmi in self.download_par['filename_must_include'])
-                        and not any(ex_pat in v for ex_pat in exclude_patterns)
-                    )]
-            ]
+        dl_table = select_cube_products(data_table, self.download_par['filename_must_include'])
 
         
         dl_df = dl_table.to_pandas()
@@ -554,16 +638,20 @@ class datap(dict):
         ##############################################################################################    
         # ANCILLARY FILES
 
-        ancillary_patterns = get_ancillary_patterns(dl_link_list)
-
-        # Explicitly exclude main files.
-        main_filenames = [Path(url).name for url in dl_link_list]
-
-        # Filter data_table directly.
+        ancillary_urls = set()
+        for cube_url in dl_link_list:
+            matches = get_ancillary_urls(cube_url, data_table['access_url'])
+            ancillary_urls.update(matches.values())
+            if _cube_product(cube_url)['selfcal']:
+                for kind in ('primary_beam', 'mask', 'continuum'):
+                    if kind not in matches:
+                        logger.warning(
+                            f"No matching selfcal {kind} found for {_archive_filename(cube_url)}; "
+                            "leaving it unset instead of substituting a standard-calibration file."
+                        )
         al_table = data_table[
             [i for i, v in enumerate(data_table['access_url'])
-            if any(p in v for p in ancillary_patterns)
-            and Path(v).name not in main_filenames]  # Exclude main files.
+             if str(v) in ancillary_urls]
         ]
 
         # To show ancillary data
@@ -747,8 +835,8 @@ class datap(dict):
             SystemExit: If no valid data cube files are found in the specified directory.
         """
         
-        data_files = [Path(url).name for url in dl_link_list 
-                      if "cube.I.pbcor" in Path(url).name]     
+        data_files = [_archive_filename(url) for url in dl_link_list
+                      if _cube_product(url) is not None]
         
         # Give the right directory and skip all ancillary files 
         data_files = [download_dir / Path(f) for f in data_files]  
@@ -758,7 +846,7 @@ class datap(dict):
             self.data_list = data_files
         else:
             logger.error(
-                "No data cube file containing the string 'cube.I.pbcor' was found in the "
+                "No supported cube.I.pbcor or cube.I.selfcal.pbcor FITS cube was found in the "
                 "downloaded data. In older cycles, data cubes may follow different naming "
                 "conventions that are not supported by this pipeline. Please submit an issue "
                 " on GitLab https://github.com/Borjamomo96/ESPADA with the "
@@ -772,38 +860,14 @@ class datap(dict):
 
         """
         """
-        # Build an index from each filename to its local path.
-        local_files = {url.split('/')[-1]: download_dir / url.split('/')[-1] for url in al_link_list}
-        
         cont_files, pb_files, mask_files = [], [], []
         
 
         for data_path in self.data_list:
-            aux_names = get_ancillary_names(str(data_path))
-            if not aux_names:
-                cont_files.append(""); pb_files.append(""); mask_files.append("")
-                continue
-            
-            # Find which filename contains each pattern.
-            continuum_path = ""
-            pb_path = ""
-            mask_path = ""
-
-            # Compare names with names. Including .name matters because otherwise
-            # the comparison is path versus name and always fails.
-            
-            
-            for filename, local_path in local_files.items():
-                if Path(aux_names['continuum']).name in filename:
-                    continuum_path = local_path
-                elif Path(aux_names['primary_beam']).name in filename:
-                    pb_path = local_path
-                elif Path(aux_names['mask']).name in filename:
-                    mask_path = local_path
-
-            cont_files.append(continuum_path)
-            pb_files.append(pb_path)
-            mask_files.append(mask_path)
+            matches = get_ancillary_urls(str(data_path), al_link_list)
+            for kind, paths in (('continuum', cont_files), ('primary_beam', pb_files), ('mask', mask_files)):
+                url = matches.get(kind)
+                paths.append(download_dir / _archive_filename(url) if url else "")
 
         self.cont_list = cont_files
         self.pb_list = pb_files
@@ -833,62 +897,6 @@ class datap(dict):
             logger.warning("Continued without taking into account any primary beams")
             self.pb_list = pb_files
             
-        else:
-            decompress_pb_files = []  
-
-            for file in pb_files:
-                if file == "":  # Ignore empty entries.
-                    decompress_pb_files.append("")
-                    continue
-
-                if file.suffix == ".gz":
-                    extracted_file_path = file.with_suffix('')  
-
-                    # Check whether the decompressed file already exists.
-                    if extracted_file_path.exists():
-                        logger.info(
-                            "The decompressed primary beam file already exists: "
-                            f"{extracted_file_path}"
-                        )
-                        decompress_pb_files.append(extracted_file_path)
-
-                        if self.download_par['remove_compressed_file']:
-                            file.unlink()
-                            logger.info(f"Compressed file deleted: {file}")
-                    else:
-                        # Try to decompress the file.
-                        try:
-                            with gzip.open(file, 'rb') as gz_in:
-                                with open(extracted_file_path, 'wb') as extracted_out:
-                                    shutil.copyfileobj(gz_in, extracted_out)
-                            logger.info(
-                                f"Decompressed primary beam file: {extracted_file_path}"
-                            )
-
-                            if self.download_par['remove_compressed_file']:
-                                file.unlink()
-                                logger.info(f"Compressed file deleted: {file}")
-
-                            decompress_pb_files.append(extracted_file_path)
-                        except Exception as e:
-                            logger.error(f"Error decompressing file '{file}': {e}")
-                else:
-                    # If this is not a compressed file (.gz), add it to the list.
-                    decompress_pb_files.append(file)
-
-            if any(decompress_pb_files):
-                self.pb_list = decompress_pb_files
-            else:
-                logger.critical(
-                "No valid primary beam files were successfully processed. Fatal error. "
-                "Please open an issue on GitLab "
-                "https://github.com/Borjamomo96/ESPADA.git with your specific case."
-                )
-                sys.exit(-1)
-
-        ##############################################################################################
-
-        ##############################################################################################
 
         if not any(mask_files):
             logger.warning(
@@ -901,71 +909,6 @@ class datap(dict):
             logger.warning("Continued without taking into account any masks")
             self.mask_list = mask_files
             
-        else:
-            decompressed_mask_files = []  
-
-            for file in mask_files:
-                if file == "":  # Ignore empty entries.
-                    decompressed_mask_files.append("")
-                    continue
-
-                if file.suffix == ".gz":
-                    extracted_file_path = file.with_suffix('')  
-
-                    # Check whether the decompressed file already exists.
-                    if extracted_file_path.exists():
-                        logger.info(
-                            "The decompressed mask file already exists: "
-                            f"{extracted_file_path}"
-                        )
-                        #Make a copy of the mask but with int values
-                        decompressed_mask_files.append(
-                            mask_float2int(extracted_file_path, self.download_par['remove_archive_mask'])
-                        )
-                        
-                        if self.download_par['remove_compressed_file']:
-                            file.unlink()
-                            logger.info(f"Compressed file deleted: {file}")
-                    else:
-                        # Try to decompress the file.
-                        try:
-                            with gzip.open(file, 'rb') as gz_in:
-                                with open(extracted_file_path, 'wb') as extracted_out:
-                                    shutil.copyfileobj(gz_in, extracted_out)
-                            logger.info(
-                                f"Decompressed mask file: {extracted_file_path}"
-                            )
-
-                            if self.download_par['remove_compressed_file']:
-                                file.unlink()
-                                logger.info(f"Compressed file deleted: {file}")
-                            #Make a copy of the mask but with int values
-                            decompressed_mask_files.append(
-                                mask_float2int(
-                                    extracted_file_path, 
-                                    self.download_par['remove_archive_mask']
-                                )
-                            )                            
-                        except Exception as e:
-                            logger.error(f"Error decompressing file '{file}': {e}")
-                else:
-                    # If this is not a compressed file (.gz), add it to the list.
-                    #Make a copy of the mask but with int values
-                    decompressed_mask_files.append(
-                        mask_float2int(file, self.download_par['remove_archive_mask'])
-                    )
-
-            if any(decompressed_mask_files):
-                self.mask_list = decompressed_mask_files
-            else:
-                logger.critical(
-                "No valid mask files were successfully processed. Fatal error. "
-                "Please open an issue on GitLab "
-                "https://github.com/Borjamomo96/ESPADA.git with your specific case."
-                )
-                sys.exit(-1)
-
-        ##############################################################################################
 
 
     # Type of querys available     
@@ -1418,8 +1361,8 @@ class datap(dict):
 
         expected_common_types = {  
             'point': bool, 
-            'public': bool, 
-            'published': bool,
+            'public': (bool, type(None)),
+            'published': (bool, type(None)),
             'print_targets': bool, 
             'print_query': bool
         }
@@ -1443,9 +1386,10 @@ class datap(dict):
             if param in self.query_par:
                 value = self.query_par[param]
                 if not isinstance(value, expected_type):
+                    expected_name = 'bool or null' if param in ('public', 'published') else expected_type.__name__
                     raise ValueError(
                         f"The parameter '{param}' in the download_par.yaml file must be of "
-                        f"type {expected_type}, but is of type {type(value)}."
+                        f"type {expected_name}, but is of type {type(value)}."
                     )
             else:
                 raise ValueError (
@@ -1546,9 +1490,9 @@ class datap(dict):
 
         # Validate download_par subparameters when present.
         if hasattr(self, 'download_par') and isinstance(self.download_par, dict):
+            self.download_par["remove_uncompressed_file"] = cleanup_enabled(self.download_par)
             download_par_expected_types = {
-                'remove_compressed_file': bool,
-                'remove_archive_mask': bool,
+                'remove_uncompressed_file': bool,
                 'dryrun': bool,
                 'print_urls': bool,
                 'filename_must_include': list,

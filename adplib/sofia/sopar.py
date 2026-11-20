@@ -9,6 +9,7 @@ from pathlib import Path
 from astropy.io import fits
 import matplotlib.pyplot as plt
 from adplib.exceptions import RecoverableError, RecoverableValueError, RecoverableFileNotFoundError
+from adplib.tap.ancillary import mask_float2int
 from astropy.io.votable import parse_single_table
 from adplib.sofia.region import (
     apply_input_region_crop,
@@ -225,52 +226,6 @@ def get_sofia_exit_message(exit_code):
     """
 
     return SOFIA_EXIT_MESSAGES.get(exit_code, SOFIA_UNKNOWN_EXIT_MESSAGE)
-
-
-def mask_float2int(file_path):
-    """
-    Create an integer FITS mask when the provided mask uses floating-point data.
-
-    Parameters
-    ----------
-    file_path : str or pathlib.Path
-        Path to the input FITS mask.
-
-    Returns
-    -------
-    pathlib.Path or str
-        Path to the integer mask, the original path if no conversion is needed,
-        or an empty string if conversion fails.
-    """
-
-    file_path = Path(file_path)
-    new_file_path = file_path.with_name(file_path.stem + '_int' + file_path.suffix)
-    
-    if new_file_path.exists():
-        logger.info(f"Found cached mask integer file '{new_file_path}'")
-        return new_file_path
-
-    try:
-        with fits.open(file_path) as hdul:
-            data = hdul[0].data
-            header = hdul[0].header
-
-            if data.dtype.kind == 'f':
-                int_data = np.round(data).astype(np.int16)
-                header['BITPIX'] = 16
-                new_hdu = fits.PrimaryHDU(data=int_data, header=header)
-                new_hdu.writeto(new_file_path, overwrite=True)
-                logger.info(
-                    f"Integer-type version of the mask '{file_path}' has been created: "
-                    f"{new_file_path}"
-                )
-                return new_file_path
-            else:
-                return file_path
-            
-    except Exception as e:
-        logger.error(f"Mask conversion to integer failed. File: {file_path}. Error: {e}")
-        return ""
 
 
 def find_previous_qa_reports(input_data, adpalmap_config, pid, logger):

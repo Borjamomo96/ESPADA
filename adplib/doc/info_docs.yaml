@@ -103,8 +103,7 @@ file:
 
     **DOWNLOAD**
     - download_par
-      - remove_compressed_file
-      - remove_archive_mask
+      - remove_uncompressed_file
       - dryrun
       - print_urls
       - filename_must_include
@@ -214,7 +213,8 @@ parameter:
 
     - **Description:** Local FITS dataset definition. It can contain a data cube,
       optional primary beam, optional mask, and optional ancillary/continuum
-      image.
+      image. Primary-beam and mask inputs also accept .fits.gz; copies are
+      prepared on demand and compressed originals are retained.
     - **Type:** string, list, dictionary, or null
     - **Examples:**
       - `input_data_set: cube.fits`
@@ -249,7 +249,8 @@ parameter:
     **download_par_file** (in config.yaml)
 
     - **Description:** Path to the TAP download configuration file. If null, the
-      packaged `adplib/tap/download_par.yaml` is used.
+      packaged `adplib/tap/download_par.yaml` is used. Its remove_uncompressed_file
+      setting also controls cleanup when reprocessing local compressed PB/masks.
     - **Type:** string or null
 
   enable_sofia: |
@@ -450,15 +451,20 @@ parameter:
   public: |
     **public** (inside query_par)
 
-    - **Description:** If True, include public archive products in the query.
-    - **Type:** boolean
+    - **Description:** True selects public observations; False selects proprietary
+      observations; null or an empty YAML value includes both, without adding a
+      data-rights restriction. This does not override constraints in search_dict
+      or a raw ADQL query. The download stage still excludes proprietary data.
+    - **Type:** boolean or null. `public:` and `public: null` are equivalent.
 
   published: |
     **published** (inside query_par)
 
-    - **Description:** If True, restrict query behavior to published products as
-      implemented by the TAP helper.
-    - **Type:** boolean
+    - **Description:** In keysearch, True selects observations with publication_year
+      recorded; False selects those without it; null or an empty YAML value keeps
+      both. This is archive publication metadata, independent of public access.
+      The other query modes currently do not apply this publication filter.
+    - **Type:** boolean or null. `published:` and `published: null` are equivalent.
 
   print_targets: |
     **print_targets** (inside query_par)
@@ -476,26 +482,35 @@ parameter:
     **download_par** (in download_par.yaml)
 
     - **Description:** Container for product download and filtering options.
+      Before downloading, products are queried per unique Member OUS UID, with
+      progress and attempt messages, up to three attempts per mirror, and 2/4-second
+      retry waits for transient failures. Mirror changes use a fresh ALMA client.
+      Successful UID tables are retained only in memory for that run; no extra
+      persistent metadata cache is created. Initial TAP queries are not retried.
+      Among equivalent Stokes-I cubes matching the filename filters, selfcal
+      products are preferred; standard pbcor cubes are used when no selfcal
+      counterpart is available. PB/mask/continuum must match that same variant.
+      Missing selfcal auxiliaries are reported and left unset.
     - **Type:** mapping
 
-  remove_compressed_file: |
-    **remove_compressed_file** (inside download_par)
+  remove_uncompressed_file: |
+    **remove_uncompressed_file** (inside download_par)
 
-    - **Description:** If True, remove compressed archive files after extraction.
-    - **Type:** boolean
-
-  remove_archive_mask: |
-    **remove_archive_mask** (inside download_par)
-
-    - **Description:** If True, remove the original archive mask after creating
-      the integer mask version used by SoFiA.
+    - **Description:** If True (default), after all dataset workers finish, remove
+      extracted primary-beam and mask files, including converted integer masks,
+      only when their original .fits.gz inputs still exist. Compressed originals
+      and inputs supplied only as .fits are retained. Copies are prepared on demand
+      for original/grouped SoFiA and QA. Download-only and SIP-only runs do not
+      extract PB/masks. Local reprocessing reads this setting from download_par_file
+      (or the packaged default) without connecting to TAP.
     - **Type:** boolean
 
   dryrun: |
     **dryrun** (inside download_par)
 
     - **Description:** If True, estimate/download-plan information is printed
-      without downloading products.
+      without downloading products. Product discovery still contacts ALMA and
+      applies the per-UID retries and mirror fallback.
     - **Type:** boolean
 
   print_urls: |
@@ -508,7 +523,10 @@ parameter:
     **filename_must_include** (inside download_par)
 
     - **Description:** List of strings that selected product filenames must
-      contain. Use this to narrow archive products.
+      contain. Use this to narrow archive products. This literal filter is
+      applied before preferring selfcal cubes over equivalent standard cubes.
+      Target/SPW substrings allow both variants. A required 'selfcal' excludes
+      standard-only cubes; a required 'cube.I.pbcor' excludes selfcal cubes.
     - **Type:** list
 
   data_dir: |
